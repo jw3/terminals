@@ -1,17 +1,17 @@
 # Machines API (Terminals)
 
-Run [Machine (Open Terminal)](https://github.com/open-webui/open-terminal) environments from shared templates. The service starts containers on demand, routes requests by template and scope, and manages persistent files and idle cleanup on Docker or Kubernetes.
+Run [Machine (Open Terminal)](https://github.com/open-webui/open-terminal) environments from shared templates. The service starts environments on demand, routes requests by template and scope, and manages persistent files and idle cleanup on Docker, Kubernetes or local Virtman VMs.
 
 **Requires Open WebUI 0.13.4 or later.**
 
 ```text
-Open WebUI → Machines → Machine (Open Terminal) containers
+Open WebUI → Machines → Machine (Open Terminal) environments
 ```
 
 > [!IMPORTANT]
 > Commercial or organizational production use requires an [Open WebUI Enterprise License](LICENSE) with Terminals access.
 
-[Quick start](#quick-start) · [Admin UI](#admin-ui) · [Templates](#templates) · [Storage](#storage-and-persistence) · [Kubernetes](#kubernetes-deployment) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
+[Quick start](#quick-start) · [Admin UI](#admin-ui) · [Templates](#templates) · [Storage](#storage-and-persistence) · [Kubernetes](#kubernetes-deployment) · [Virtman](docs/virtman.md) · [Configuration](#configuration) · [Troubleshooting](#troubleshooting)
 
 ## Quick start
 
@@ -339,7 +339,7 @@ Every `MACHINES_*` setting also accepts its `TERMINALS_*` name. You can mix pref
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `MACHINES_BACKEND` | `docker` | `docker`, `kubernetes`, or `kubernetes-operator` |
+| `MACHINES_BACKEND` | `docker` | `docker`, `kubernetes`, `kubernetes-operator`, or `virtman` |
 | `MACHINES_API_KEY` | *(auto-generated)* | Bearer token for API auth |
 | `MACHINES_HOST` | `0.0.0.0` | Orchestrator API bind host |
 | `MACHINES_PORT` | `3000` | Orchestrator API bind port |
