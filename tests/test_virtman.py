@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import tempfile
@@ -92,6 +93,25 @@ class VirtmanTests(unittest.IsolatedAsyncioTestCase):
         backend.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
         self.addAsyncCleanup(backend.close)
         return backend
+
+    async def test_concurrent_requests_wait_for_the_same_cold_boot(self):
+        second_worker = await self.new_worker()
+        booting = asyncio.Event()
+        ready = self.backend._ready
+
+        async def slow_boot(key, generation, observation):
+            booting.set()
+            await asyncio.sleep(5.5)  # Exceeds the regular five-second lifecycle lock wait.
+            return await ready(key, generation, observation)
+
+        with patch.object(self.backend, "_ready", slow_boot):
+            async with asyncio.TaskGroup() as clients:
+                first = clients.create_task(self.backend.ensure_terminal("t", "user:a"))
+                await asyncio.wait_for(booting.wait(), 10)
+                second = clients.create_task(second_worker.ensure_terminal("t", "user:a"))
+        self.assertEqual(first.result()["api_key"], second.result()["api_key"])
+        calls = [json.loads(line)[3] for line in (self.dir / "argv").read_text().splitlines()]
+        self.assertEqual(calls.count("ensure"), 1)
 
     async def test_lost_success_restart_replacement_and_cleanup_failure(self):
         key = self.backend._key("t", "user:a")

@@ -10,7 +10,7 @@ from machines.config import settings
 from machines.db.session import engine
 
 @asynccontextmanager
-async def instance_lock(key_name, *, shared=False):
+async def instance_lock(key_name, *, shared=False, timeout=5.0):
     # Do not hold a SQLite write transaction while the backend persists activity.
     # The lock file is shared by all workers using this database and is never unlinked.
     if engine.dialect.name == "sqlite":
@@ -32,7 +32,7 @@ async def instance_lock(key_name, *, shared=False):
 
             acquire = lambda: fcntl.flock(lock, (fcntl.LOCK_SH if shared else fcntl.LOCK_EX) | fcntl.LOCK_NB)
         try:
-            deadline = asyncio.get_running_loop().time() + 5
+            deadline = asyncio.get_running_loop().time() + timeout
             while True:
                 try:
                     acquire()
@@ -50,7 +50,10 @@ async def instance_lock(key_name, *, shared=False):
         )
         async with engine.connect() as connection:
             async with connection.begin():
-                await connection.execute(text("SET LOCAL lock_timeout = '5s'"))
+                await connection.execute(
+                    text("SELECT set_config('lock_timeout', :timeout, true)"),
+                    {"timeout": f"{max(1, round(timeout * 1000))}ms"},
+                )
                 try:
                     await connection.execute(
                         text("SELECT pg_advisory_xact_lock_shared(:key)" if shared else "SELECT pg_advisory_xact_lock(:key)"), {"key": key}

@@ -37,7 +37,8 @@ class ProvisioningError(RuntimeError):
 class Backend(ABC):
     """Backend caches use the same deterministic key as persistent lifecycle state."""
 
-    def __init__(self):
+    def __init__(self, *, provision_lock_timeout=5.0):
+        self._provision_lock_timeout = provision_lock_timeout
         self._instances = {}
         self._specs = {}
         self._activity_synced_at = {}
@@ -61,7 +62,10 @@ class Backend(ABC):
         from machines.utils.instances import instance_lock
         context_id = normalize_context_id(context_id)
         key = self._key(template_id, context_id)
-        async with instance_lock("template:" + template_id, shared=True), instance_lock(key):
+        async with (
+            instance_lock("template:" + template_id, shared=True),
+            instance_lock(key, timeout=self._provision_lock_timeout),
+        ):
             # Read under the template lock: edits/deletion cannot race allocation.
             spec = await resolve_template_spec(template_id)
             scope = (spec or {}).get("scope")

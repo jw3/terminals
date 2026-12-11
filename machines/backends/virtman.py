@@ -58,7 +58,8 @@ def configuration(spec):
 
 class VirtmanBackend(Backend):
     def __init__(self):
-        super().__init__()
+        # WebUI requests the working directory and terminal capabilities together on first use.
+        super().__init__(provision_lock_timeout=settings.provision_timeout_seconds)
         self.root = Path(settings.virtman_workspace_root)
         if (not self.root.is_absolute() or self.root.resolve(strict=True) != self.root
                 or not self.root.is_dir() or self.root.stat().st_mode & 0o022):
