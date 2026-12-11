@@ -70,7 +70,9 @@ async def stop_instance(backend, template_id, context_id):
     from machines.utils.context import get_terminal_id
     await close_instance_sessions(get_terminal_id(template_id, context_id))
 
-    if settings.backend == "docker":
+    if settings.backend == "virtman":
+        await backend.stop(get_terminal_id(template_id, context_id))
+    elif settings.backend == "docker":
         from aiodocker.exceptions import DockerError
 
         docker = await backend._get_docker()
@@ -135,7 +137,9 @@ async def stop_instance(backend, template_id, context_id):
 
 async def remove_home(backend, row, spec):
 
-    if settings.backend == "docker":
+    if settings.backend == "virtman":
+        await backend.reset(row.template_id, row.context_id, spec)
+    elif settings.backend == "docker":
         import shutil
 
         home = backend._home_dir(row.template_id, row.context_id)

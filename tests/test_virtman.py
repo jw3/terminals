@@ -1,0 +1,179 @@
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+
+from machines.backends import create_backend
+from machines.backends.base import ProvisioningError
+from machines.backends.virtman import configuration
+from machines.config import settings
+from machines.models.base import Base
+from machines.models.template import Template
+from machines.utils.instances import change_instance
+
+# External CLI double for wire-format, restart and ambiguous-response coverage.
+CLI = """#!/usr/bin/env python3
+import json, pathlib, sys
+root = pathlib.Path(__file__).parent
+args = sys.argv[1:]
+verb = args[3]
+if verb == 'ensure':
+    req = json.load(sys.stdin)
+    uid, key, owner = (req[k] for k in ('uuid','instance','owner'))
+else:
+    uid, key, owner = [args[args.index('--'+k)+1] for k in ('uuid','instance','owner')]
+file = root/(uid+'.json')
+obs = json.loads(file.read_text()) if file.exists() else dict(version=1, owner=owner, instance=key,
+    uuid=uid, name='terminal-'+key, state='absent', started_at=None, ipv4=None)
+with (root/'argv').open('a') as log:
+    log.write(json.dumps(args)+'\\n')
+if verb == 'ensure':
+    (root/(uid+'.request')).write_text(json.dumps(req))
+    obs.update(state='running',ipv4='192.0.2.10',generation_state='defined')
+if verb == 'stop':
+    obs['state']='shutoff'
+if verb == 'retire':
+    if (root/'busy').exists():
+        print(json.dumps(dict(version=1,error=dict(code='storage_in_use'))))
+        sys.exit(1)
+    obs.update(state='absent',generation_state='retired')
+file.write_text(json.dumps(obs))
+if verb == 'ensure' and (root/'lose').exists():
+    (root/'lose').unlink()
+    print(json.dumps(dict(version=1,error=dict(code='deadline_exceeded'))))
+    sys.exit(1)
+print(json.dumps(obs))
+"""
+
+
+class VirtmanTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.dir = Path(self.tmp.name)
+        ws = self.dir/"homes"
+        ws.mkdir(mode=0o700)
+        key = self.dir/"secret"
+        key.write_bytes(os.urandom(32))
+        key.chmod(0o600)
+        binary = self.dir/"vmn"
+        binary.write_text(CLI)
+        binary.chmod(0o700)
+        config = {"backend": "virtman", "virtman_workspace_root": str(ws), "virtman_key_file": str(key),
+                  "virtman_owner": "fixture", "virtman_binary": str(binary), "image": "base", "allowed_images": "base*"}
+        for name, value in config.items():
+            self.enterContext(patch.object(settings, name, value))
+        engine = create_async_engine(f"sqlite+aiosqlite:///{self.dir}/state.sqlite3")
+        self.addAsyncCleanup(engine.dispose)
+        sessions = async_sessionmaker(engine, expire_on_commit=False)
+        self.enterContext(patch("machines.utils.instances.engine", engine))
+        for module in ["machines.backends.virtman", "machines.db.session", "machines.utils.template_lifecycle",
+                       "machines.utils.template_specs"]:
+            self.enterContext(patch(module+".async_session", sessions))
+        async with engine.begin() as c:
+            await c.run_sync(Base.metadata.create_all)
+        async with sessions() as s:
+            s.add(Template(id="t", data={"scope": "user"}))
+            await s.commit()
+        self.backend = await self.new_worker()
+
+    async def new_worker(self):
+        backend = create_backend()
+        await backend.client.aclose()
+        def upstream(request):
+            if not request.headers.get("authorization"):
+                return httpx.Response(401)
+            return httpx.Response(200, json={"home": "/home/user"})
+        backend.client = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        self.addAsyncCleanup(backend.close)
+        return backend
+
+    async def test_lost_success_restart_replacement_and_cleanup_failure(self):
+        key = self.backend._key("t", "user:a")
+        (self.dir/"lose").touch()
+        with self.assertRaisesRegex(ProvisioningError, "deadline_exceeded"):
+            await self.backend.ensure_terminal("t", "user:a")
+        other = await self.new_worker()
+        info = await other.ensure_terminal("t", "user:a")
+        before = await other._record(key)
+        uid = before["generation"]["uuid"]
+        self.assertNotIn(info["api_key"], json.dumps(before))
+        self.assertNotIn(info["api_key"], (self.dir/"argv").read_text())
+        req = json.loads((self.dir/(uid+".request")).read_text())
+        self.assertEqual(req["guest_config"]["env"]["OPEN_TERMINAL_API_KEY"], info["api_key"])
+        marker = self.dir/"homes"/key/"mine"
+        marker.write_text("keep")
+        await change_instance(other, "t", "user:a", "restart")
+        self.assertEqual((await other._record(key))["generation"]["uuid"], uid)
+        (self.dir/"busy").touch()
+        with self.assertRaisesRegex(ProvisioningError, "storage_in_use"):
+            await other._retire(key, await other._record(key))
+        self.assertTrue(marker.exists())
+        (self.dir/"busy").unlink()
+        changed = await other._ensure_terminal("t", "user:a", {"image":"base2"})
+        self.assertTrue(changed["api_key"] != info["api_key"])
+        self.assertEqual(marker.read_text(), "keep")
+        await change_instance(other, "t", "user:a", "delete")
+        self.assertFalse(marker.parent.exists())
+
+    async def test_readiness_requires_authentication_and_correct_home(self):
+        await self.backend.client.aclose()
+        self.backend.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200)))
+        with self.assertRaisesRegex(ProvisioningError, "unauthenticated"):
+            await self.backend.ensure_terminal("t", "user:b")
+        await self.backend.client.aclose()
+        self.backend.client = httpx.AsyncClient(transport=httpx.MockTransport(
+            lambda r: httpx.Response(200, json={"home":"/wrong"}) if "authorization" in r.headers else httpx.Response(401)))
+        with patch.object(settings, "provision_timeout_seconds", .4), self.assertRaisesRegex(ProvisioningError, "deadline"):
+            await self.backend.ensure_terminal("t", "user:b")
+
+    async def test_rejects_invalid_template_and_unowned_home(self):
+        for spec in [{"network_profile":"custom"}, {"storage_mode":"shared"}, {"restricted":True},
+                     {"cpu_limit":"500m"}, {"memory_limit":"1"}, {"storage":"1Mi"}, {"image":"other"},
+                     {"env":{"OPEN_TERMINAL_ALLOWED_DOMAINS":"example.org"}}]:
+            with self.subTest(spec=spec), self.assertRaises(ProvisioningError):
+                configuration(spec)
+        existing = self.dir/"homes"/self.backend._key("t", "user:c")
+        existing.mkdir()
+        (existing/"untouched").touch()
+        with self.assertRaises((FileExistsError, ProvisioningError)):
+            await self.backend.ensure_terminal("t", "user:c")
+        with self.assertRaises(ProvisioningError):
+            await change_instance(self.backend, "t", "user:c", "delete")
+        self.assertTrue((existing/"untouched").exists())
+
+
+    async def test_failed_reset_is_recovered_before_next_boot(self):
+        await self.backend.ensure_terminal("t", "user:a")
+        key = self.backend._key("t", "user:a")
+        directory = self.dir/"homes"/key
+        marker = directory/"clear-on-reset"
+        marker.touch()
+        (self.dir/"busy").touch()
+        with self.assertRaisesRegex(ProvisioningError, "storage_in_use"):
+            await change_instance(self.backend, "t", "user:a", "reset")
+        self.assertTrue(marker.is_file())
+        (self.dir/"busy").unlink()
+        worker = await self.new_worker()
+        await worker.ensure_terminal("t", "user:a")
+        self.assertTrue(directory.is_dir())
+        self.assertFalse(marker.exists())
+
+    async def test_replaced_workspace_blocks_delete(self):
+        await self.backend.ensure_terminal("t", "user:a")
+        key = self.backend._key("t", "user:a")
+        directory = self.dir/"homes"/key
+        directory.rename(directory.with_name("original"))
+        replacement = self.dir/"unrelated"
+        replacement.mkdir()
+        (replacement/"marker").touch()
+        directory.symlink_to(replacement, target_is_directory=True)
+        with self.assertRaisesRegex(ProvisioningError, "identity changed"):
+            await change_instance(self.backend, "t", "user:a", "delete")
+        self.assertTrue((replacement/"marker").exists())
+        self.assertIsNotNone(await self.backend._record(key))

@@ -141,6 +141,13 @@ def _clamp_template(data: dict) -> dict:
                 detail=f"Image '{result['image']}' not in allowed list",
             )
 
+    if settings.backend == "virtman":
+        from machines.backends.virtman import configuration
+        from machines.utils.template_specs import merge_template_defaults
+        try:
+            configuration(merge_template_defaults(result))
+        except (ProvisioningError, ValueError) as exc:
+            raise HTTPException(422, str(exc)) from exc
     return result
 
 

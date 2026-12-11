@@ -166,6 +166,9 @@ class Backend(ABC):
             except Exception:
                 log.exception("Idle reaper error")
 
+    async def _reaper_info(self, row):
+        return self._instances.get(row.id)
+
     async def _reap_idle(self):
         from sqlalchemy import select
         from machines.db.session import async_session
@@ -200,7 +203,7 @@ class Backend(ABC):
                                 continue
                         if await self._apply_due_reset(row.template_id, row.context_id, spec):
                             continue
-                        info = self._instances.get(row.id)
+                        info = await self._reaper_info(row)
                         if not info:
                             continue
                         active_at = last_active.replace(tzinfo=timezone.utc).timestamp() if last_active else time.time()

@@ -10,6 +10,10 @@ def create_backend() -> Backend:
         from machines.backends.docker import DockerBackend
 
         return DockerBackend()
+    elif settings.backend == "virtman":
+        from machines.backends.virtman import VirtmanBackend
+
+        return VirtmanBackend()
     elif settings.backend == "kubernetes":
         from machines.backends.kubernetes import KubernetesBackend
 

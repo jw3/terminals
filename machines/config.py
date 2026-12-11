@@ -46,6 +46,15 @@ class Settings(BaseSettings):
     backend: str = "docker"
     network_profiles: dict[str, dict[str, Any]] = Field(default_factory=dict)
 
+    # Managed VMs use a local vmn installation and a dedicated workspace parent.
+    virtman_binary: str = "vmn"
+    virtman_connect: str = "qemu:///system"
+    virtman_owner: str = ""
+    virtman_key_file: str = ""
+    virtman_workspace_root: str = ""
+    virtman_command_timeout_seconds: int = Field(default=120, gt=0)
+    virtman_force: bool = False
+
     # Docker settings
     image: str = "ghcr.io/open-webui/open-terminal:latest"
     # Always, IfNotPresent, or Never; empty pulls :latest (or untagged) images on every
