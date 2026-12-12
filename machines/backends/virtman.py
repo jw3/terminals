@@ -81,7 +81,13 @@ class VirtmanBackend(Backend):
         self.uri = connection if connection.startswith("qemu:") else f"qemu:///{connection}"
         if profile.get("managed_workspace_root") != str(self.root):
             raise ValueError("Terminals and Virtman must select the same workspace parent")
-        self.storage = Path(profile.get("root_data_dir", "/var/lib/vman"))
+        if "root_data_dir" in profile:
+            self.storage = Path(profile["root_data_dir"])
+        elif self.uri == "qemu:///session":
+            data = Path(os.environ.get("XDG_DATA_HOME", ""))
+            self.storage = (data if data.is_absolute() else Path.home() / ".local/share") / "virtman"
+        else:
+            self.storage = Path("/var/lib/vman")
         if not self.storage.is_absolute() or self.storage.resolve(strict=True) != self.storage or not self.storage.is_dir():
             raise ValueError("Configure a canonical Virtman storage directory")
         self.storage_identity = self._storage_id()

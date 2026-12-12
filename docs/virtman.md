@@ -12,6 +12,8 @@ Run Terminals as a dedicated Linux service account on the KVM host. Each templat
 
 Install a service-readable config at `/etc/terminals/virtman.toml`. The verified deployment uses the system connection.
 
+Set `root_data_dir` explicitly to pin the service store. A local session config that omits it uses `$XDG_DATA_HOME/virtman`, normally `~/.local/share/virtman` under the service account. The managed guest still requires the libvirt DHCP network described above.
+
 ```toml
 connection = "system"
 root_data_dir = "/srv/virtman"

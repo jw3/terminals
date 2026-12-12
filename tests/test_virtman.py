@@ -100,6 +100,16 @@ class VirtmanTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(backend.close)
         return backend
 
+    async def test_session_profile_uses_the_service_accounts_data_directory(self):
+        data = self.dir / "data"
+        storage = data / "virtman"
+        storage.mkdir(parents=True)
+        self.profile.write_text(f'connection = "session"\nmanaged_workspace_root = "{self.dir / "homes"}"\n')
+        with patch.dict(os.environ, {"XDG_DATA_HOME": str(data)}):
+            backend = await self.new_worker()
+            self.assertEqual(backend.uri, "qemu:///session")
+            self.assertEqual(backend.storage, storage)
+
     async def test_concurrent_requests_wait_for_the_same_cold_boot(self):
         second_worker = await self.new_worker()
         booting = asyncio.Event()
