@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import stat
+import tomllib
 import uuid
 from pathlib import Path
 
@@ -64,9 +65,27 @@ class VirtmanBackend(Backend):
         if (not self.root.is_absolute() or self.root.resolve(strict=True) != self.root
                 or not self.root.is_dir() or self.root.stat().st_mode & 0o022):
             raise ValueError("Configure a protected, existing Virtman workspace root")
-        if (settings.virtman_connect not in {"qemu:///system", "qemu:///session"}
-                or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", settings.virtman_owner)):
-            raise ValueError("Configure a local QEMU URI and a stable Virtman installation owner")
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", settings.virtman_owner):
+            raise ValueError("Configure a stable Virtman installation owner")
+        self.config_path = Path(settings.virtman_config)
+        if not self.config_path.is_absolute():
+            raise ValueError("Configure an absolute Virtman config path")
+        raw = self.config_path.read_bytes()
+        try:
+            profile = tomllib.loads(raw.decode("utf-8"))
+        except (UnicodeError, tomllib.TOMLDecodeError):
+            raise ValueError("Invalid Virtman TOML configuration") from None
+        connection = profile.get("connection")
+        if connection not in ("system", "session", "qemu:///system", "qemu:///session"):
+            raise ValueError("Select a local QEMU connection in the Virtman config")
+        self.uri = connection if connection.startswith("qemu:") else f"qemu:///{connection}"
+        if profile.get("managed_workspace_root") != str(self.root):
+            raise ValueError("Terminals and Virtman must select the same workspace parent")
+        self.storage = Path(profile.get("root_data_dir", "/var/lib/vman"))
+        if not self.storage.is_absolute() or self.storage.resolve(strict=True) != self.storage or not self.storage.is_dir():
+            raise ValueError("Configure a canonical Virtman storage directory")
+        self.storage_identity = self._storage_id()
+        self.config_digest = hashlib.sha256(raw).hexdigest()
         # A dedicated installation secret lets workers reconstruct a per-generation key
         # without putting credentials in lifecycle JSON, SQL parameters or logs.
         fd = os.open(settings.virtman_key_file, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -84,21 +103,30 @@ class VirtmanBackend(Backend):
         async with async_session() as session:
             row = await session.get(TemplateLifecycleState, key)
             state = (row.data or {}).get("virtman") if row else None
-        if state and state["scope"] != self._scope():
-            raise ProvisioningError("Virtman installation or workspace root changed")
+        if state and (state["scope"] != self._scope()
+                      or state.get("storage", self.storage_identity) != self.storage_identity):
+            raise ProvisioningError("Virtman installation, storage or workspace root changed")
         return state
 
     def _guest_key(self, key, gen):
         return hmac.digest(self.secret, f"{settings.virtman_owner}/{key}/{gen['uuid']}".encode(), "sha256").hex()
 
+    def _storage_id(self):
+        st = self.storage.stat()
+        return [str(self.storage), st.st_dev, st.st_ino]
+
     def _scope(self):
+        if self._storage_id() != self.storage_identity:
+            raise ProvisioningError("Virtman storage root changed")
         st = os.fstat(self.root_fd)
         if not os.path.samestat(st, self.root.lstat()) or st.st_mode & 0o022:
             raise ProvisioningError("Virtman workspace parent changed")
-        return [settings.virtman_owner, settings.virtman_connect, str(self.root), st.st_dev, st.st_ino,
+        return [settings.virtman_owner, self.uri, str(self.root), st.st_dev, st.st_ino,
                 hashlib.sha256(self.secret).hexdigest()]
 
     async def _save(self, key, state):
+        if state is not None:
+            state.setdefault("storage", self.storage_identity)
         # The caller owns Terminals' cross-worker instance lock.
         async with async_session() as session:
             row = await session.get(TemplateLifecycleState, key)
@@ -109,7 +137,7 @@ class VirtmanBackend(Backend):
 
     async def _call(self, verb, key, gen, request=None):
         timeout = settings.virtman_command_timeout_seconds
-        args = [settings.virtman_binary, "--connect", settings.virtman_connect, "managed", verb]
+        args = [settings.virtman_binary, "--config", str(self.config_path), "managed", verb]
         if verb == "ensure":
             args += ["--stdin", "--timeout", str(timeout)]
         else:
@@ -122,6 +150,7 @@ class VirtmanBackend(Backend):
             proc = await asyncio.create_subprocess_exec(
                 *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                env={**os.environ, "VMN_MANAGED_CONFIG_SHA256": self.config_digest},
             )
         except OSError:
             raise ProvisioningError("Could not launch vmn") from None

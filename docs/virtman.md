@@ -10,10 +10,12 @@ Run Terminals as a dedicated Linux service account on the KVM host. Each templat
 - Grant libvirt/QEMU search access on the storage parents and access to private VM media. The service must be able to read the inventory and backing chains of other retained VMs, including running guests. On a dedicated test host, using the same dedicated UID/GID for the QEMU file-access account and Terminals satisfies DAC. Configure permissions and mandatory-access-control rules for the production host. Keep seed media private.
 - Keep the Terminals database and install key private. All workers of this installation must share the same database, key, owner ID, storage mounts and libvirt connection. The database retains the generation UUID and configuration digest. The adapter derives each guest credential from its identity and a dedicated 32-byte installation key. Back up that key with the Terminals state. Retire existing generations before replacing it.
 
-Example Virtman configuration in the service account’s `~/.config/virtman/config.toml`
+Install a service-readable config at `/etc/terminals/virtman.toml`. The verified deployment uses the system connection.
 
 ```toml
+connection = "system"
 root_data_dir = "/srv/virtman"
+metadata_path = "/srv/terminals/metadata.sqlite3"
 managed_workspace_root = "/srv/terminals/homes"
 
 [provisioning]
@@ -27,7 +29,7 @@ Example Terminals settings
 ```dotenv
 MACHINES_BACKEND=virtman
 MACHINES_VIRTMAN_BINARY=/usr/local/bin/vmn
-MACHINES_VIRTMAN_CONNECT=qemu:///system
+MACHINES_VIRTMAN_CONFIG=/etc/terminals/virtman.toml
 MACHINES_VIRTMAN_OWNER=terminals-production
 MACHINES_VIRTMAN_WORKSPACE_ROOT=/srv/terminals/homes
 MACHINES_VIRTMAN_KEY_FILE=/srv/terminals/install.key
@@ -35,6 +37,8 @@ MACHINES_IMAGE=open-terminal-v1
 MACHINES_ALLOWED_IMAGES=open-terminal-v1,open-terminal-v2
 MACHINES_PROVISION_TIMEOUT_SECONDS=300
 ```
+
+Terminals passes this absolute config path to every managed command. Each worker pins the file contents at startup. Restart workers after editing the file. Existing generations stay bound to their recorded libvirt connection and workspace. To upgrade an existing installation, configure its original connection, storage root, workspace, owner, database and install key before restarting. Replace `MACHINES_VIRTMAN_CONNECT` with `MACHINES_VIRTMAN_CONFIG`. Use the same profile for manual operations, for example `vmn --config /etc/terminals/virtman.toml images`.
 
 Set the usual `MACHINES_API_KEY` for clients. Give each separate Terminals installation its own `MACHINES_VIRTMAN_OWNER` and install key. The allowlist applies again at provisioning time, including older templates. The defaults are one vCPU, 2048 MiB of RAM, and a 12 GiB virtual root disk. The existing resource caps apply. Template resource values must resolve to whole CPUs, MiB and GiB respectively. Disk size controls the VM root. The host filesystem controls workspace capacity.
 
@@ -46,7 +50,7 @@ A timeout can follow a successful VM creation or shutdown. Retry the same Termin
 
 Run the regular tests from the Terminals checkout with `python -m unittest discover -s tests -v` and the Virtman tests with `cargo test --all-targets`. The fast suites use a subprocess protocol fixture, SQLite, the libvirt test driver, real qcow2 files and seed ISOs.
 
-For release acceptance, run a dedicated Terminals server against a disposable KVM host, a test SQLite database, and two approved bootable registry entries. Run the opt-in test on that same server host as the service account. Export its `MACHINES_API_KEY`, `MACHINES_VIRTMAN_OWNER`, `MACHINES_VIRTMAN_KEY_FILE`, `MACHINES_VIRTMAN_WORKSPACE_ROOT`, and any `MACHINES_VIRTMAN_BINARY` or `MACHINES_VIRTMAN_CONNECT` override. Set the following test inputs.
+For release acceptance, run a dedicated Terminals server against a disposable KVM host, a test SQLite database, and two approved bootable registry entries. Run the opt-in test on that same server host as the service account. Export its `MACHINES_API_KEY`, `MACHINES_VIRTMAN_OWNER`, `MACHINES_VIRTMAN_KEY_FILE`, `MACHINES_VIRTMAN_WORKSPACE_ROOT`, and any `MACHINES_VIRTMAN_BINARY` or `MACHINES_VIRTMAN_CONFIG` override. Set the following test inputs.
 
 ```sh
 export VMN_LIVE_URL=http://127.0.0.1:3000

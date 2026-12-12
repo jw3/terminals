@@ -48,7 +48,7 @@ class Settings(BaseSettings):
 
     # Managed VMs use a local vmn installation and a dedicated workspace parent.
     virtman_binary: str = "vmn"
-    virtman_connect: str = "qemu:///system"
+    virtman_config: str = "/etc/terminals/virtman.toml"
     virtman_owner: str = ""
     virtman_key_file: str = ""
     virtman_workspace_root: str = ""

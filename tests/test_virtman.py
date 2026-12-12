@@ -19,9 +19,13 @@ from machines.utils.instances import change_instance
 
 # External CLI double for wire-format, restart and ambiguous-response coverage.
 CLI = """#!/usr/bin/env python3
-import json, pathlib, sys
+import hashlib, json, os, pathlib, sys
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
+assert args[:1] == ['--config'] and args[2] == 'managed'
+if hashlib.sha256(pathlib.Path(args[1]).read_bytes()).hexdigest() != os.environ['VMN_MANAGED_CONFIG_SHA256']:
+    print(json.dumps(dict(version=1,error=dict(code='invalid_request'))))
+    sys.exit(1)
 verb = args[3]
 if verb == 'ensure':
     req = json.load(sys.stdin)
@@ -65,7 +69,9 @@ class VirtmanTests(unittest.IsolatedAsyncioTestCase):
         binary = self.dir/"vmn"
         binary.write_text(CLI)
         binary.chmod(0o700)
-        config = {"backend": "virtman", "virtman_workspace_root": str(ws), "virtman_key_file": str(key),
+        self.profile = self.dir / "service.toml"
+        self.profile.write_text(f'connection = "system"\nroot_data_dir = "{self.dir}"\nmanaged_workspace_root = "{ws}"\n')
+        config = {"virtman_config": str(self.profile), "backend": "virtman", "virtman_workspace_root": str(ws), "virtman_key_file": str(key),
                   "virtman_owner": "fixture", "virtman_binary": str(binary), "image": "base", "allowed_images": "base*"}
         for name, value in config.items():
             self.enterContext(patch.object(settings, name, value))
@@ -140,6 +146,26 @@ class VirtmanTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(marker.read_text(), "keep")
         await change_instance(other, "t", "user:a", "delete")
         self.assertFalse(marker.parent.exists())
+
+    async def test_service_config_change_cannot_redirect_a_generation(self):
+        key = self.backend._key("t", "user:a")
+        await self.backend.ensure_terminal("t", "user:a")
+        argv = [json.loads(line) for line in (self.dir/"argv").read_text().splitlines()]
+        self.assertTrue(all(args[:3] == ["--config", str(self.profile), "managed"] for args in argv))
+        self.profile.write_text(self.profile.read_text().replace('"system"', '"session"'))
+        with self.assertRaisesRegex(ProvisioningError, "invalid_request"):
+            await self.backend.stop(key)
+        replacement = await self.new_worker()
+        with self.assertRaisesRegex(ProvisioningError, "changed"):
+            await replacement.stop(key)
+        alternate_store = self.dir / "second-store"
+        alternate_store.mkdir()
+        self.profile.write_text(self.profile.read_text().replace('"session"', '"qemu:///system"')
+                                .replace(f'root_data_dir = "{self.dir}"', f'root_data_dir = "{alternate_store}"'))
+        moved = await self.new_worker()
+        with self.assertRaisesRegex(ProvisioningError, "changed"):
+            await moved.stop(key)
+        self.assertEqual(len(argv), len((self.dir/"argv").read_text().splitlines()))
 
     async def test_readiness_requires_authentication_and_correct_home(self):
         await self.backend.client.aclose()

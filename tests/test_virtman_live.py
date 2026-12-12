@@ -39,8 +39,8 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
                 context = f"{os.environ['MACHINES_VIRTMAN_OWNER']}/{instance(user)}/{gen['uuid']}"
                 return {**gen, "api_key": hmac.digest(keydata, context.encode(), "sha256").hex()}
         def inspect(user, gen):
-            result = subprocess.run([os.environ.get("MACHINES_VIRTMAN_BINARY", "vmn"), "--connect",
-                                     os.environ.get("MACHINES_VIRTMAN_CONNECT", "qemu:///system"),
+            result = subprocess.run([os.environ.get("MACHINES_VIRTMAN_BINARY", "vmn"), "--config",
+                                     os.environ.get("MACHINES_VIRTMAN_CONFIG", "/etc/terminals/virtman.toml"),
                                      "managed", "inspect", "--owner", os.environ["MACHINES_VIRTMAN_OWNER"],
                                      "--instance", instance(user), "--uuid", gen["uuid"]],
                                     capture_output=True, check=True)
@@ -71,8 +71,8 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(stopped["state"], "shutoff")
                 self.assertIsNone(stopped["ipv4"])
                 capture = subprocess.run(
-                    [os.environ.get("MACHINES_VIRTMAN_BINARY", "vmn"), "--connect",
-                     os.environ.get("MACHINES_VIRTMAN_CONNECT", "qemu:///system"), "baseline", a["uuid"],
+                    [os.environ.get("MACHINES_VIRTMAN_BINARY", "vmn"), "--config",
+                     os.environ.get("MACHINES_VIRTMAN_CONFIG", "/etc/terminals/virtman.toml"), "baseline", a["uuid"],
                      template + "-capture", "--allow-credentials"], capture_output=True,
                 )
                 self.assertNotEqual(capture.returncode, 0)
