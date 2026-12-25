@@ -11,6 +11,7 @@ import shutil
 import stat
 import tomllib
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 import httpx
@@ -55,6 +56,19 @@ def configuration(spec):
         "env": build_terminal_env(spec.get("env"), cpu_limit=spec.get("cpu_limit"),
                                   memory_limit=spec.get("memory_limit")),
     }
+
+
+@contextmanager
+def _managed_stdin(request):
+    # A fast inspect or rejected ensure can exit before uvloop writes to a pipe.
+    # Supply stdin at launch so the response survives even an immediate exit.
+    if request is None:
+        yield asyncio.subprocess.DEVNULL
+        return
+    with os.fdopen(os.memfd_create("vmn-request"), "w+b") as stream:
+        stream.write(json.dumps(request).encode())
+        stream.seek(0)
+        yield stream
 
 
 class VirtmanBackend(Backend):
@@ -153,16 +167,17 @@ class VirtmanBackend(Backend):
                 if settings.virtman_force:
                     args += ["--force"]
         try:
-            proc = await asyncio.create_subprocess_exec(
-                *args, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.DEVNULL,
-                env={**os.environ, "VMN_MANAGED_CONFIG_SHA256": self.config_digest},
-            )
+            with _managed_stdin(request) as stdin:
+                proc = await asyncio.create_subprocess_exec(
+                    *args, stdin=stdin, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env={**os.environ, "VMN_MANAGED_CONFIG_SHA256": self.config_digest},
+                )
         except OSError:
             raise ProvisioningError("Could not launch vmn") from None
         try:
             async with asyncio.timeout(timeout + 2):
-                raw, _ = await proc.communicate(json.dumps(request).encode() if request else b"")
+                raw, _ = await proc.communicate()
         except TimeoutError:
             raise ProvisioningError("Virtman command timed out") from None
         finally:

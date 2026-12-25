@@ -129,6 +129,30 @@ class VirtmanTests(unittest.IsolatedAsyncioTestCase):
         calls = [json.loads(line)[3] for line in (self.dir / "argv").read_text().splitlines()]
         self.assertEqual(calls.count("ensure"), 1)
 
+    async def test_fast_exit_preserves_observations_and_early_rejection(self):
+        # Force vmn to exit before the event loop can feed a subprocess pipe.
+        spawn = asyncio.create_subprocess_exec
+        calls = []
+
+        async def exited(*args, **kwargs):
+            calls.append((args[4], kwargs["stdin"]))
+            proc = await spawn(*args, **kwargs)
+            await asyncio.wait_for(proc.wait(), 5)
+            return proc
+
+        key = self.backend._key("t", "user:a")
+        gen = {"uuid": "72cde0cb-e165-466d-a15c-d2ce37db75c6"}
+        with patch.object(asyncio, "create_subprocess_exec", exited):
+            for verb, state in (("inspect", "absent"), ("stop", "shutoff"), ("retire", "absent")):
+                obs = await self.backend._call(verb, key, gen)
+                self.assertEqual(obs["state"], state)
+            # A changed profile is rejected before vmn reads the ensure request.
+            self.profile.write_text(self.profile.read_text() + "\n")
+            with self.assertRaisesRegex(ProvisioningError, "invalid_request"):
+                await self.backend._call("ensure", key, gen, {"version": 1})
+        self.assertEqual([verb for verb, _ in calls], ["inspect", "stop", "retire", "ensure"])
+        self.assertTrue(all(stdin == asyncio.subprocess.DEVNULL for _, stdin in calls[:3]))
+
     async def test_lost_success_restart_replacement_and_cleanup_failure(self):
         key = self.backend._key("t", "user:a")
         (self.dir/"lose").touch()
