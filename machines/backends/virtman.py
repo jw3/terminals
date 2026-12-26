@@ -323,27 +323,84 @@ class VirtmanBackend(Backend):
                 state["replacement"]["phase"] = "ensuring"
             await self._save(key, state)
 
+    async def _probe_guest(self, ip, credential, *, current=None):
+        """A successful rejection and an authenticated home identify Open Terminal."""
+        url = f"http://{ip}:8000/files/cwd"
+        try:
+            denied = await self.client.get(url)
+            if denied.status_code == 200:
+                raise ManagedError("bootstrap_failed", "Guest endpoint permits unauthenticated requests")
+            if denied.status_code not in (401, 403):
+                return False
+            # A read-only poll runs outside the provisioning lock. Recheck
+            # ownership and the address before sending the generation key.
+            if current is not None and not await current():
+                return False
+            res = await self.client.get(url, headers={"Authorization": f"Bearer {credential}"})
+            return res.status_code == 200 and res.json().get("home") == "/home/user"
+        except (httpx.TransportError, ValueError, AttributeError):
+            return False
+
     async def _ready(self, key, gen, obs):
         credential = self._guest_key(key, gen)
         while obs["state"] == "running":
             if obs["ipv4"]:
                 ip = str(ipaddress.IPv4Address(obs["ipv4"]))
-                url = f"http://{ip}:8000/files/cwd"
-                try:
-                    denied = await self.client.get(url)
-                    if denied.status_code == 200:
-                        raise ManagedError("bootstrap_failed", "Guest endpoint permits unauthenticated requests")
-                    if denied.status_code in (401, 403):
-                        res = await self.client.get(url, headers={"Authorization": f"Bearer {credential}"})
-                        if res.status_code == 200 and res.json().get("home") == "/home/user":
-                            return dict(workload_name=f"terminal-{key}", host=ip, port=8000,
-                                        api_key=credential, started_at=parse_started_at(obs.get("started_at")))
-                except (httpx.TransportError, ValueError, AttributeError):
-                    pass
+                if await self._probe_guest(ip, credential):
+                    return dict(workload_name=f"terminal-{key}", host=ip, port=8000,
+                                api_key=credential, started_at=parse_started_at(obs.get("started_at")))
             await asyncio.sleep(.5)
             # Keep the final authenticated boot observation for the caller.
             obs.update(await self._call("inspect", key, gen))
         raise ManagedError("bootstrap_failed", "Guest stopped before Open Terminal became ready")
+
+    async def readiness(self, template_id, context_id):
+        """Observe one snapshot without waiting for a startup lock or changing clocks."""
+        key = self._key(template_id, context_id)
+        state = await self._record(key, check_home=True)
+        if not state:
+            return "absent", None
+        if state.get("resetting"):
+            return "stopping", None
+        if state.get("replacement", {}).get("phase") in {"validated", "retiring"}:
+            return "replacing", None
+        # During "ensuring", generation already identifies the new candidate.
+        # Authentication can succeed even if its initiating caller timed out.
+        gen = state["generation"]
+        if not gen:
+            return "absent", None
+        if gen.get("retiring"):
+            return "stopping", None
+        obs = await self._call("inspect", key, gen)
+        phase = obs.get("generation_state")
+        if phase in {"retiring", "retired"} or obs["state"] == "shutdown":
+            return "stopping", None
+        if phase == "creating":
+            return "starting", None
+        if obs["state"] != "running":
+            return {"absent": "absent", "shutoff": "stopped", "crashed": "stopped"}.get(obs["state"], "unknown"), None
+        if phase != "defined":
+            return "unknown", None
+        stamp = obs.get("boot_id") or obs.get("started_at")
+        boot = None
+        if stamp:
+            identity = json.dumps(["readiness", settings.virtman_owner, key, gen["uuid"], stamp]).encode()
+            boot = hmac.digest(self.secret, identity, "sha256").hex()
+        if not obs["ipv4"]:
+            return "network", boot
+
+        async def current():
+            # Two snapshots fence a probe racing a restart, DHCP move, or
+            # retirement. Checking the row also covers a pending replacement
+            # while the original VM is still running.
+            return (await self._call("inspect", key, gen) == obs
+                    and await self._record(key, check_home=True) == state)
+
+        ip = str(ipaddress.IPv4Address(obs["ipv4"]))
+        authenticated = await self._probe_guest(ip, self._guest_key(key, gen), current=current)
+        if not await current():
+            return "unknown", None
+        return ("ready" if authenticated else "authenticating"), boot
 
     def _request(self, cfg, key, gen):
         return _payload(cfg, key, gen["uuid"], self.root, self._guest_key(key, gen))

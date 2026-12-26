@@ -69,6 +69,35 @@ Managed errors carry `code`, `detail` and `request_id`. Check the template and i
 
 Idle expiry runs from authenticated readiness or the last user activity, whichever was later. Maximum lifetime runs from the current boot or the first observed start if the provider lacks a timestamp. Both timers stop the guest. Workspace retention independently deletes the environment after inactivity, measured from the last activity or initial creation. A zero value disables the corresponding timer. Administrative inspection and worker adoption do not renew activity.
 
+## Readiness for interactive clients
+
+Use `GET /_virtman/readiness` with the same server key, user, template and
+chat or model context as the intended guest request. A browser using the
+Open WebUI role reaches it through WebUI's authenticated machine proxy.
+The server resolves the instance from those trusted headers. Never send
+the Terminals server key to a browser.
+
+The response has `Cache-Control: no-store`, `version: 1`, a `status` string and
+a nullable, opaque `boot` value. A single check has a four-second deadline.
+It never creates an environment, starts a stopped guest, waits on a startup
+lock or renews activity. It can run during a lifecycle request. A running
+domain must reject anonymous access and return the expected home to an
+authenticated probe before it can report `ready`. A changed observation
+invalidates that result.
+
+| Status | Meaning |
+| --- | --- |
+| `absent`, `stopped` | No active guest. An authorized start or first use is required. |
+| `starting`, `network`, `authenticating` | Waiting for the VM, IPv4 address or terminal authentication. |
+| `replacing`, `stopping` | Replacement or shutdown is in progress. |
+| `unknown` | The state is ambiguous. Observe again before acting. |
+| `ready` | The authenticated check succeeded for the current guest. |
+
+After a lost restart acknowledgement, require a different non-null boot
+identifier from the previously running guest before reporting success.
+An observation alone cannot prove a shell command ran. Never repeat a
+command or terminal creation to recover a missing response.
+
 ## Verification
 
 A timeout can follow a successful VM creation or shutdown. Retry the same Terminals environment. To diagnose it manually, use the installation owner, the template/context instance ID and its saved UUID with `vmn managed inspect`. For a storage dependency or incomplete inventory, keep the row and ledger, restore access or resolve the dependency, then repeat the action. If a workspace exists before its ownership is recorded, inspect it on the host before moving it aside or restoring its matching database record.

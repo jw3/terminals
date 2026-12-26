@@ -20,7 +20,7 @@ from loguru import logger
 from starlette.background import BackgroundTask
 
 from machines.backends.base import ProvisioningError
-from machines.backends.errors import ManagedError, request_id
+from machines.backends.errors import ManagedError, managed_error_response, request_id
 from machines.config import settings
 from machines.utils.context import (
     CONTEXT_HEADERS, TEMPLATE_HEADERS, CHAT_HEADERS, MODEL_HEADERS, terminal_identity, get_terminal_id,
@@ -378,9 +378,38 @@ async def get_openapi_spec(request: Request, user_id: str = Depends(verify_proxy
     return JSONResponse(content=_strip_auth_from_spec(await _fetch_spec_with_retry(instance)))
 
 
+_READINESS_TIMEOUT = 4
+
+
+async def _virtman_readiness(request, user_id):
+    headers = {"Cache-Control": "no-store"}
+    if settings.backend != "virtman":
+        raise HTTPException(404, "Readiness unavailable", headers=headers)
+    if request.method != "GET":
+        raise HTTPException(405, "Use GET for readiness", headers={**headers, "Allow": "GET"})
+    try:
+        async with asyncio.timeout(_READINESS_TIMEOUT):
+            template_id, context_id = await _request_target(request, user_id)
+            status, boot = await request.app.state.backend.readiness(template_id, context_id)
+    except TimeoutError:
+        response = await managed_error_response(request, ManagedError("deadline_exceeded"))
+    except ManagedError as exc:
+        response = await managed_error_response(request, exc)
+    except HTTPException as exc:
+        exc.headers = {**(exc.headers or {}), **headers}
+        raise
+    else:
+        response = JSONResponse({"version": 1, "status": status, "boot": boot})
+    response.headers.update(headers)
+    return response
+
+
 @router.api_route("/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"])
 async def proxy(path: str, request: Request, background_tasks: BackgroundTasks,
                 x_user_id: str = Depends(verify_proxy_user)):
+    # Keep the reserved path out of the auto-provisioning proxy for all verbs.
+    if path.rstrip("/") == "_virtman/readiness":
+        return await _virtman_readiness(request, x_user_id)
     template_id, context_id = await _request_target(request, x_user_id)
     return await _proxy_request(request, x_user_id, path, background_tasks,
                                 template_id=template_id, context_id=context_id)
