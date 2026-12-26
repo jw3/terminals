@@ -27,8 +27,9 @@ if hashlib.sha256(pathlib.Path(args[1]).read_bytes()).hexdigest() != os.environ[
     print(json.dumps(dict(version=1,error=dict(code='invalid_request'))))
     sys.exit(1)
 verb = args[3]
-if verb == 'ensure':
-    req = json.load(sys.stdin)
+if verb in ('ensure', 'validate'):
+    payload = sys.stdin.buffer.read()
+    req = json.loads(payload)
     uid, key, owner = (req[k] for k in ('uuid','instance','owner'))
 else:
     uid, key, owner = [args[args.index('--'+k)+1] for k in ('uuid','instance','owner')]
@@ -37,7 +38,21 @@ obs = json.loads(file.read_text()) if file.exists() else dict(version=1, owner=o
     uuid=uid, name='terminal-'+key, state='absent', started_at=None, ipv4=None)
 with (root/'argv').open('a') as log:
     log.write(json.dumps(args)+'\\n')
+if verb == 'validate':
+    (root/'validate.bytes').write_bytes(payload)
+    if (root/'invalid').exists():
+        print(json.dumps(dict(version=1,error=dict(code='invalid_request', message='private'))))
+        sys.exit(1)
+    incumbent = args[args.index('--incumbent-uuid')+1] if '--incumbent-uuid' in args else None
+    if (root/'incompatible').exists():
+        sys.exit(2)
+    if (root/'mismatch').exists():
+        incumbent = uid
+    obs.update(state='validated', incumbent_uuid=incumbent)
+    print(json.dumps(obs))
+    sys.exit(0)
 if verb == 'ensure':
+    (root/'ensure.bytes').write_bytes(payload)
     (root/(uid+'.request')).write_text(json.dumps(req))
     obs.update(state='running',ipv4='192.0.2.10',generation_state='defined')
 if verb == 'stop':
@@ -48,15 +63,16 @@ if verb == 'retire':
         sys.exit(1)
     obs.update(state='absent',generation_state='retired')
 file.write_text(json.dumps(obs))
-if verb == 'ensure' and (root/'lose').exists():
-    (root/'lose').unlink()
+loss = root/('lose' if verb == 'ensure' else 'lose-'+verb)
+if loss.exists():
+    loss.unlink()
     print(json.dumps(dict(version=1,error=dict(code='deadline_exceeded'))))
     sys.exit(1)
 print(json.dumps(obs))
 """
 
 
-class VirtmanTests(unittest.IsolatedAsyncioTestCase):
+class VirtmanFixture(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -78,6 +94,7 @@ class VirtmanTests(unittest.IsolatedAsyncioTestCase):
         engine = create_async_engine(f"sqlite+aiosqlite:///{self.dir}/state.sqlite3")
         self.addAsyncCleanup(engine.dispose)
         sessions = async_sessionmaker(engine, expire_on_commit=False)
+        self.sessions = sessions
         self.enterContext(patch("machines.utils.instances.engine", engine))
         for module in ["machines.backends.virtman", "machines.db.session", "machines.utils.template_lifecycle",
                        "machines.utils.template_specs"]:
@@ -100,6 +117,8 @@ class VirtmanTests(unittest.IsolatedAsyncioTestCase):
         self.addAsyncCleanup(backend.close)
         return backend
 
+
+class VirtmanTests(VirtmanFixture):
     async def test_session_profile_uses_the_service_accounts_data_directory(self):
         data = self.dir / "data"
         storage = data / "virtman"

@@ -9,6 +9,7 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from machines.backends import create_backend
+from machines.backends.errors import ManagedError, managed_error_response
 from machines.config import settings
 from machines.db.session import close_db, init_db
 from machines.logging import setup_logging
@@ -50,6 +51,7 @@ app = FastAPI(
     openapi_url=None,  # Disable built-in OpenAPI; proxy router serves the terminal spec
 )
 
+app.add_exception_handler(ManagedError, managed_error_response)
 app.add_middleware(RequestIdMiddleware)
 app.add_middleware(
     CORSMiddleware,

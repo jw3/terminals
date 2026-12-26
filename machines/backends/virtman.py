@@ -9,46 +9,83 @@ import os
 import re
 import shutil
 import stat
+import time
 import tomllib
 import uuid
 from contextlib import contextmanager
+from fractions import Fraction
 from pathlib import Path
 
 import httpx
 
-from machines.backends.base import Backend, ProvisioningError, parse_started_at
+from machines.backends.base import Backend, parse_started_at
+from machines.backends.errors import ManagedError
 from machines.config import settings
 from machines.db.session import async_session
 from machines.models.template import TemplateLifecycleState
 from machines.utils.context import DEFAULT_CONTEXT_ID
 from machines.utils.env import build_terminal_env
-from machines.utils.instances import instance_lock
+from machines.utils.instances import instance_lock, stop_instance
 from machines.utils.parsing import parse_cpu_nanos, parse_size
+from machines.utils.template_lifecycle import observe_terminal_boot
+
+
+REQUEST_LIMIT = 65_536
+
+
+def _payload(cfg, key, uid, root, credential):
+    """Serialize once for both validation and ensure. Never persist these bytes."""
+    request = {k: v for k, v in cfg.items() if k != "env"}
+    request.update(version=1, owner=settings.virtman_owner, instance=key, uuid=uid,
+                   name=f"terminal-{key}", workspace={"source": str(root / key), "target": "/home/user"},
+                   guest_config={"env": {**cfg["env"], "OPEN_TERMINAL_API_KEY": credential}})
+    try:
+        raw = json.dumps(request, separators=(",", ":"), ensure_ascii=False, sort_keys=True).encode()
+    except (UnicodeError, TypeError, ValueError):
+        raise ManagedError("invalid_request", "Invalid guest configuration encoding") from None
+    if len(raw) > REQUEST_LIMIT:
+        raise ManagedError("invalid_request", "The managed guest request exceeds 65,536 bytes")
+    return raw
 
 
 def configuration(spec):
     allowed = {"name", "scope", "image", "env", "cpu_limit", "memory_limit", "storage",
                "idle_timeout_minutes", "retention_period_minutes", "max_lifetime_minutes"}
-    if set(spec) - allowed or "OPEN_TERMINAL_ALLOWED_DOMAINS" in (spec.get("env") or {}):
-        raise ProvisioningError("Template requests options unsupported by the local Virtman backend")
+    env = spec.get("env", {})
+    if not isinstance(env, dict) or any(
+        not isinstance(k, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", k)
+        or not isinstance(v, str) or "\0" in v for k, v in env.items()
+    ):
+        raise ManagedError("invalid_request", "Use valid environment names and string values without NUL")
+    if set(spec) - allowed or {"OPEN_TERMINAL_ALLOWED_DOMAINS", "OPEN_TERMINAL_API_KEY"}.intersection(env):
+        raise ManagedError("invalid_request", "Template requests options unsupported by the local Virtman backend")
     image = spec.get("image", settings.image)
     patterns = [p.strip() for p in settings.allowed_images.split(",") if p.strip()]
-    if not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", image) or not any(
+    if not isinstance(image, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", image) or not any(
         fnmatch.fnmatchcase(image, pattern) for pattern in patterns
     ):
-        raise ProvisioningError("Select an approved Virtman registry image")
+        raise ManagedError("invalid_request", "Select an approved Virtman registry image")
 
     def units(field, default, parse, divisor, cap):
+        # Avoid rounding a fractional resource up or down to a whole unit,
+        # including quantities below a nanocore or byte.
+        def exact(value):
+            match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)\s*([A-Za-z]*)", str(value).strip())
+            if not match or match[2] not in (("", "m") if field == "cpu_limit" else ("", "Ki", "Mi", "Gi", "Ti")):
+                raise ValueError
+            return Fraction(match[1]) * parse("1" + match[2])
+
         try:
-            size = parse(spec.get(field, default))
+            size = exact(spec.get(field, default))
             count, remainder = divmod(size, divisor)
-            if count < 1 or remainder or (cap and size > parse(cap)):
+            maximum = 2**32 - 1 if field == "cpu_limit" else (2**64 - 1) // divisor
+            if not 1 <= count <= maximum or remainder or (cap and size > exact(cap)):
                 raise ValueError()
             return count
         except (ValueError, TypeError, OverflowError):
-            raise ProvisioningError(f"Invalid whole-unit Virtman resource: {field}") from None
+            raise ManagedError("invalid_request", f"Invalid whole-unit Virtman resource: {field}") from None
 
-    return {
+    cfg = {
         "image": image,
         "vcpus": units("cpu_limit", "1", parse_cpu_nanos, 10**9, settings.max_cpu),
         "memory_mib": units("memory_limit", "2048Mi", parse_size, 2**20, settings.max_memory),
@@ -56,6 +93,9 @@ def configuration(spec):
         "env": build_terminal_env(spec.get("env"), cpu_limit=spec.get("cpu_limit"),
                                   memory_limit=spec.get("memory_limit")),
     }
+    # Instance ID, UUID and key have fixed-width ASCII encodings for every scope.
+    _payload(cfg, "0" * 32, str(uuid.UUID(int=1)), Path(settings.virtman_workspace_root), "0" * 64)
+    return cfg
 
 
 @contextmanager
@@ -66,7 +106,7 @@ def _managed_stdin(request):
         yield asyncio.subprocess.DEVNULL
         return
     with os.fdopen(os.memfd_create("vmn-request"), "w+b") as stream:
-        stream.write(json.dumps(request).encode())
+        stream.write(request if isinstance(request, bytes) else json.dumps(request).encode())
         stream.seek(0)
         yield stream
 
@@ -119,13 +159,40 @@ class VirtmanBackend(Backend):
         self.root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         self.client = httpx.AsyncClient(trust_env=False, follow_redirects=False, timeout=3)
 
-    async def _record(self, key):
+    async def _record(self, key, *, check_home=False):
         async with async_session() as session:
             row = await session.get(TemplateLifecycleState, key)
+            if row and not isinstance(row.data, (dict, type(None))):
+                raise ManagedError("invalid_state", "Invalid Virtman lifecycle record")
             state = (row.data or {}).get("virtman") if row else None
-        if state and (state["scope"] != self._scope()
-                      or state.get("storage", self.storage_identity) != self.storage_identity):
-            raise ProvisioningError("Virtman installation, storage or workspace root changed")
+        if state is not None:
+            if not isinstance(state, dict) or state.get("scope") != self._scope() or (
+                state.get("storage", self.storage_identity) != self.storage_identity
+            ):
+                raise ManagedError("ownership_conflict", "Virtman installation, storage or workspace root changed")
+            try:
+                gen = state["generation"]
+                if gen is not None:
+                    if (str(uuid.UUID(gen["uuid"])) != gen["uuid"]
+                            or not re.fullmatch("[a-f0-9]{64}", gen["config"])):
+                        raise ValueError
+                if "replacement" in state:
+                    pending = state["replacement"]
+                    candidate = pending["candidate"]
+                    if (pending["phase"] not in {"validated", "retiring", "ensuring"}
+                            or str(uuid.UUID(pending["incumbent"])) != pending["incumbent"]
+                            or not re.fullmatch("[a-f0-9]{64}", candidate["config"])
+                            or str(uuid.UUID(candidate["uuid"])) != candidate["uuid"]
+                            or candidate["uuid"] == pending["incumbent"]):
+                        raise ValueError
+                    expected = candidate["uuid"] if pending["phase"] == "ensuring" else pending["incumbent"]
+                    if (not gen or gen["uuid"] != expected
+                            or (pending["phase"] == "ensuring" and gen["config"] != candidate["config"])):
+                        raise ManagedError("ownership_conflict")
+                if check_home and (not state.get("resetting") or gen is not None):
+                    self._check_home(key, state)
+            except (KeyError, ValueError, TypeError, AttributeError):
+                raise ManagedError("invalid_state", "Invalid Virtman lifecycle record") from None
         return state
 
     def _guest_key(self, key, gen):
@@ -136,11 +203,14 @@ class VirtmanBackend(Backend):
         return [str(self.storage), st.st_dev, st.st_ino]
 
     def _scope(self):
-        if self._storage_id() != self.storage_identity:
-            raise ProvisioningError("Virtman storage root changed")
-        st = os.fstat(self.root_fd)
-        if not os.path.samestat(st, self.root.lstat()) or st.st_mode & 0o022:
-            raise ProvisioningError("Virtman workspace parent changed")
+        try:
+            if self._storage_id() != self.storage_identity:
+                raise ManagedError("ownership_conflict", "Virtman storage root changed")
+            st = os.fstat(self.root_fd)
+            if not os.path.samestat(st, self.root.lstat()) or st.st_mode & 0o022:
+                raise ManagedError("ownership_conflict", "Virtman workspace parent changed")
+        except OSError:
+            raise ManagedError("storage_failed") from None
         return [settings.virtman_owner, self.uri, str(self.root), st.st_dev, st.st_ino,
                 hashlib.sha256(self.secret).hexdigest()]
 
@@ -151,15 +221,17 @@ class VirtmanBackend(Backend):
         async with async_session() as session:
             row = await session.get(TemplateLifecycleState, key)
             if row is None:
-                raise ProvisioningError("Missing Terminals lifecycle row")
+                raise ManagedError("invalid_state", "Missing Terminals lifecycle row")
             row.data = {**(row.data or {}), "virtman": state}
             await session.commit()
 
-    async def _call(self, verb, key, gen, request=None):
+    async def _call(self, verb, key, gen, request=None, *, incumbent=None):
         timeout = settings.virtman_command_timeout_seconds
         args = [settings.virtman_binary, "--config", str(self.config_path), "managed", verb]
-        if verb == "ensure":
+        if verb in {"ensure", "validate"}:
             args += ["--stdin", "--timeout", str(timeout)]
+            if verb == "validate" and incumbent is not None:
+                args += ["--incumbent-uuid", incumbent]
         else:
             args += ["--owner", settings.virtman_owner, "--instance", key, "--uuid", gen["uuid"]]
             if verb != "inspect":
@@ -174,12 +246,12 @@ class VirtmanBackend(Backend):
                     env={**os.environ, "VMN_MANAGED_CONFIG_SHA256": self.config_digest},
                 )
         except OSError:
-            raise ProvisioningError("Could not launch vmn") from None
+            raise ManagedError("connection_failed", "Could not launch vmn") from None
         try:
             async with asyncio.timeout(timeout + 2):
                 raw, _ = await proc.communicate()
         except TimeoutError:
-            raise ProvisioningError("Virtman command timed out") from None
+            raise ManagedError("deadline_exceeded", "Virtman command timed out") from None
         finally:
             if proc.returncode is None:
                 try:
@@ -189,19 +261,29 @@ class VirtmanBackend(Backend):
                 await proc.wait()
         try:
             obs = json.loads(raw)
-            if not isinstance(obs, dict) or obs.get("version") != 1:
+            if not isinstance(obs, dict) or type(obs.get("version")) is not int or obs["version"] != 1:
                 raise ValueError()
             if proc.returncode:
-                code = obs.get("error", {}).get("code")
-                known = {"invalid_request", "ownership_conflict", "connection_failed", "deadline_exceeded",
-                         "storage_in_use", "incomplete_inventory", "storage_failed", "bootstrap_failed", "invalid_state"}
-                raise ProvisioningError("Virtman: " + (code if code in known else "command failed"))
+                raise ManagedError(obs["error"]["code"])
+            if "error" in obs:
+                raise ValueError
             if (obs["uuid"] != gen["uuid"] or obs["owner"] != settings.virtman_owner or
                     obs["instance"] != key or (obs["state"] != "absent" and obs["name"] != f"terminal-{key}")):
                 raise ValueError()
+            if verb == "validate":
+                if obs["state"] != "validated" or obs["incumbent_uuid"] != incumbent:
+                    raise ValueError
+            elif obs["state"] not in {"absent", "running", "shutoff", "shutdown", "paused", "blocked",
+                                     "crashed", "pmsuspended"}:
+                raise ValueError
+            if obs["state"] == "running":
+                if obs["ipv4"] is not None:
+                    ipaddress.IPv4Address(obs["ipv4"])
+                if any(obs.get(k) is not None and not isinstance(obs[k], str) for k in ("boot_id", "started_at")):
+                    raise ValueError
             return obs
         except (ValueError, KeyError, TypeError, AttributeError):
-            raise ProvisioningError("Invalid Virtman protocol response") from None
+            raise ManagedError("invalid_response") from None
 
     async def _home(self, key, state):
         scope = self._scope()
@@ -210,7 +292,7 @@ class VirtmanBackend(Backend):
             try:
                 os.mkdir(key, mode=0o700, dir_fd=self.root_fd)
             except FileExistsError:
-                raise ProvisioningError("Unrecorded workspace requires operator review") from None
+                raise ManagedError("ownership_conflict", "Unrecorded workspace requires operator review") from None
             st = os.stat(key, dir_fd=self.root_fd, follow_symlinks=False)
             os.fsync(self.root_fd)
             state = {"scope": scope, "home": [st.st_dev, st.st_ino], "generation": None}
@@ -222,19 +304,23 @@ class VirtmanBackend(Backend):
         try:
             st = os.stat(key, dir_fd=self.root_fd, follow_symlinks=False)
         except FileNotFoundError:
-            raise ProvisioningError("Recorded Virtman workspace is missing") from None
+            raise ManagedError("ownership_conflict", "Recorded Virtman workspace is missing") from None
+        except OSError:
+            raise ManagedError("storage_failed") from None
         if not stat.S_ISDIR(st.st_mode) or [st.st_dev, st.st_ino] != state["home"]:
-            raise ProvisioningError("Virtman workspace identity changed")
+            raise ManagedError("ownership_conflict", "Virtman workspace identity changed")
 
-    async def _retire(self, key, state):
+    async def _retire(self, key, state, *, candidate=None):
         gen = state.get("generation")
         if gen:
             gen["retiring"] = True
             await self._save(key, state)
             obs = await self._call("retire", key, gen)
             if obs["state"] != "absent" or obs.get("generation_state") != "retired":
-                raise ProvisioningError("Virtman retirement is incomplete")
-            state["generation"] = None
+                raise ManagedError("invalid_state", "Virtman retirement is incomplete")
+            state["generation"] = candidate
+            if candidate is not None:
+                state["replacement"]["phase"] = "ensuring"
             await self._save(key, state)
 
     async def _ready(self, key, gen, obs):
@@ -246,59 +332,131 @@ class VirtmanBackend(Backend):
                 try:
                     denied = await self.client.get(url)
                     if denied.status_code == 200:
-                        raise ProvisioningError("Guest endpoint permits unauthenticated requests")
+                        raise ManagedError("bootstrap_failed", "Guest endpoint permits unauthenticated requests")
                     if denied.status_code in (401, 403):
                         res = await self.client.get(url, headers={"Authorization": f"Bearer {credential}"})
                         if res.status_code == 200 and res.json().get("home") == "/home/user":
                             return dict(workload_name=f"terminal-{key}", host=ip, port=8000,
                                         api_key=credential, started_at=parse_started_at(obs.get("started_at")))
-                except (httpx.TransportError, ValueError):
+                except (httpx.TransportError, ValueError, AttributeError):
                     pass
             await asyncio.sleep(.5)
-            obs = await self._call("inspect", key, gen)
-        raise ProvisioningError("Guest stopped before Open Terminal became ready")
+            # Keep the final authenticated boot observation for the caller.
+            obs.update(await self._call("inspect", key, gen))
+        raise ManagedError("bootstrap_failed", "Guest stopped before Open Terminal became ready")
 
-    async def _ensure_terminal(self, template_id, context_id=DEFAULT_CONTEXT_ID, spec=None):
+    def _request(self, cfg, key, gen):
+        return _payload(cfg, key, gen["uuid"], self.root, self._guest_key(key, gen))
+
+    async def _prepare_replacement(self, key, state, cfg, digest, obs):
+        """Validate before any disruption. A retry reuses the exact recorded identity."""
+        incumbent = state["generation"]
+        pending = state.get("replacement")
+        if pending and pending["phase"] != "ensuring":
+            if pending["incumbent"] != incumbent["uuid"]:
+                raise ManagedError("ownership_conflict")
+            candidate = pending["candidate"]
+            if candidate["config"] != digest:
+                if pending["phase"] == "retiring":
+                    raise ManagedError("invalid_state", "Restore the template used by the pending replacement")
+                candidate = None
+        else:
+            candidate = None
+        candidate = candidate or {"uuid": str(uuid.uuid4()), "config": digest}
+        payload = self._request(cfg, key, candidate)
+        # Once Virtman records retirement, the incumbent no longer qualifies
+        # for validation. Complete only the transition previously authorized.
+        if obs.get("generation_state") in {"retiring", "retired"}:
+            if not pending or pending["phase"] != "retiring" or not incumbent.get("retiring"):
+                raise ManagedError("invalid_state", "Retirement requires reconciliation")
+            return candidate, payload
+        # An initial ensure may have failed before writing any provider record.
+        reserved = obs["state"] != "absent" or obs.get("generation_state") is not None
+        await self._call("validate", key, candidate, payload,
+                         incumbent=incumbent["uuid"] if reserved else None)
+        state["replacement"] = {"incumbent": incumbent["uuid"], "candidate": candidate, "phase": "validated"}
+        await self._save(key, state)
+        return candidate, payload
+
+    async def _ensure_terminal(self, template_id, context_id=DEFAULT_CONTEXT_ID, spec=None, *, restart=False):
         key = self._key(template_id, context_id)
         cfg = configuration(spec or {})
-        state = await self._record(key)
+        try:
+            async with asyncio.timeout(settings.provision_timeout_seconds):
+                return await self._ensure_locked(key, template_id, context_id, spec, cfg, restart)
+        except TimeoutError:
+            raise ManagedError("deadline_exceeded", "Guest readiness deadline exceeded; retry this environment") from None
+        except OSError:
+            raise ManagedError("storage_failed") from None
+
+    async def _ensure_locked(self, key, template_id, context_id, spec, cfg, restart):
+        digest = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
+        state = await self._record(key, check_home=True)
         if state and state.get("resetting"):
             await self.reset(template_id, context_id, spec)
             state = None
         gen = state and state["generation"]
-        fingerprint = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
-        try:
-            async with asyncio.timeout(settings.provision_timeout_seconds):
-                obs = await self._call("inspect", key, gen) if gen else None
-                if gen and gen.get("retiring"):
-                    await self._retire(key, state)
-                    gen = obs = None
-                if not obs or obs["state"] != "running":
-                    if await self._apply_due_reset(template_id, context_id, spec):
-                        state = await self._record(key)
-                        gen = None
-                    state = await self._home(key, state)
-                    if gen and gen["config"] != fingerprint:
-                        await self._retire(key, state)
-                        gen = None
-                    if not gen:
-                        gen = {"uuid": str(uuid.uuid4()), "config": fingerprint}
-                        state["generation"] = gen
-                        await self._save(key, state)
-                    request = {k: v for k, v in cfg.items() if k != "env"}
-                    request.update(version=1, owner=settings.virtman_owner, instance=key, uuid=gen["uuid"],
-                                   name=f"terminal-{key}", workspace={"source": str(self.root/key), "target": "/home/user"},
-                                   guest_config={"env": {**cfg["env"], "OPEN_TERMINAL_API_KEY": self._guest_key(key, gen)}})
-                    obs = await self._call("ensure", key, gen, request)
-                info = await self._ready(key, gen, obs)
-        except TimeoutError:
-            raise ProvisioningError("Guest readiness deadline exceeded; retry this environment") from None
+        obs = await self._call("inspect", key, gen) if gen else None
+        running = bool(obs and obs["state"] == "running")
+        pending = state and state.get("replacement")
+        if pending:
+            if pending["phase"] == "ensuring" and gen["config"] == digest:
+                # Lost ensure response. Adopt an already running candidate.
+                restart = False
+            elif pending["phase"] == "validated" and pending["candidate"]["config"] == digest:
+                restart = True
+            elif pending["phase"] == "retiring" and pending["candidate"]["config"] != digest:
+                raise ManagedError("invalid_state", "Restore the template used by the pending replacement")
+        starting = not running or restart or bool(gen and gen.get("retiring"))
+        if starting:
+            state = await self._home(key, state)
+            payload = candidate = None
+            if gen and gen["config"] != digest:
+                candidate, payload = await self._prepare_replacement(key, state, cfg, digest, obs)
+            elif running and restart:
+                payload = self._request(cfg, key, gen)
+                await self._call("validate", key, gen, payload)
+            if running:
+                await stop_instance(self, template_id, context_id)
+            if await self._apply_due_reset(template_id, context_id, spec):
+                state = await self._home(key, None)
+                gen = None
+                if not candidate:
+                    payload = None
+            if candidate and gen:
+                state["replacement"]["phase"] = "retiring"
+                await self._retire(key, state, candidate=candidate)
+                gen = candidate
+            elif not gen:
+                gen = candidate or {"uuid": str(uuid.uuid4()), "config": digest}
+                state["generation"] = gen
+                await self._save(key, state)
+            elif gen.get("retiring"):
+                raise ManagedError("invalid_state", "Retirement requires reconciliation")
+            obs = await self._call("ensure", key, gen, payload or self._request(cfg, key, gen))
+        first_seen = time.time()
+        if starting:
+            # Preserve lifetime through a readiness timeout. Idle time starts
+            # only after this worker or a successor authenticates the guest.
+            await observe_terminal_boot(
+                key, gen["uuid"], obs, started=True, first_seen=first_seen, pending=True,
+            )
+        info = await self._ready(key, gen, obs)
+        info["started_at"], _ = await observe_terminal_boot(
+            key, gen["uuid"], obs, started=starting, first_seen=first_seen,
+        )
+        if state.get("replacement"):
+            state.pop("replacement")
+            await self._save(key, state)
         return info
+
+    async def restart_locked(self, template_id, context_id, spec):
+        return await self._ensure_terminal(template_id, context_id, spec, restart=True)
 
     async def get_terminal_info(self, template_id, context_id=DEFAULT_CONTEXT_ID):
         key = self._key(template_id, context_id)
         async with instance_lock(key):
-            state = await self._record(key)
+            state = await self._record(key, check_home=True)
             gen = state and state["generation"]
             if gen and not gen.get("retiring"):
                 try:
@@ -307,33 +465,35 @@ class VirtmanBackend(Backend):
                         if obs["state"] == "running":
                             return await self._ready(key, gen, obs)
                 except TimeoutError:
-                    raise ProvisioningError("Guest readiness deadline exceeded") from None
+                    raise ManagedError("deadline_exceeded", "Guest readiness deadline exceeded") from None
         return None
 
     async def status(self, name):
         key = name.removeprefix("terminal-")
-        state = await self._record(key)
+        state = await self._record(key, check_home=True)
         gen = state and state["generation"]
         if not gen:
-            return "missing"
+            return "absent"
         value = (await self._call("inspect", key, gen))["state"]
-        return {"absent": "missing", "shutoff": "stopped"}.get(value, value)
+        return {"shutoff": "stopped"}.get(value, value)
 
     async def stop(self, key):
-        state = await self._record(key)
+        state = await self._record(key, check_home=True)
         if state and state["generation"]:
+            await self._call("inspect", key, state["generation"])
             obs = await self._call("stop", key, state["generation"])
             if obs["state"] not in {"absent", "shutoff", "crashed"}:
-                raise ProvisioningError("Guest is still active")
+                raise ManagedError("invalid_state", "Guest is still active")
 
     async def reset(self, template_id, context_id=DEFAULT_CONTEXT_ID, spec=None):
         key = self._key(template_id, context_id)
-        state = await self._record(key)
+        state = await self._record(key, check_home=True)
         if state is None:
             if os.path.lexists(self.root/key):
-                raise ProvisioningError("Unrecorded workspace requires operator review")
+                raise ManagedError("ownership_conflict", "Unrecorded workspace requires operator review")
             return
         state["resetting"] = True
+        state.pop("replacement", None)
         await self._save(key, state)
         await self._retire(key, state)
         if os.path.lexists(self.root/key):
@@ -347,17 +507,20 @@ class VirtmanBackend(Backend):
             except asyncio.CancelledError:
                 await removal
                 raise
+            except OSError:
+                raise ManagedError("storage_failed", "Could not remove the recorded workspace") from None
         await self._save(key, None)
         self.forget(key)
 
     async def _reaper_info(self, row):
         # Another worker may have restarted or replaced the guest since our last request.
-        state = await self._record(row.id)
+        state = await self._record(row.id, check_home=True)
         gen = state and state["generation"]
         if gen:
             obs = await self._call("inspect", row.id, gen)
             if obs["state"] == "running":
-                return {"started_at": parse_started_at(obs["started_at"])}
+                started_at, idle_since = await observe_terminal_boot(row.id, gen["uuid"], obs, row=row)
+                return {"started_at": started_at, "idle_since": idle_since}
         return None
 
     async def close(self):

@@ -198,12 +198,23 @@ async def delete_locked_instance(backend, row, spec):
         await session.commit()
 
 
-async def describe_instance(backend, row):
+async def describe_instance(backend, row, *, inventory=False):
+    from machines.backends.errors import ManagedError
+
     if settings.backend == "docker":
         name = backend._container_name(row.template_id, row.context_id)
     else:
         name = f"terminal-{row.id}"
-    status = await backend.status(name)
+    error = None
+    try:
+        status = await backend.status(name)
+    except ManagedError as exc:
+        if not inventory:
+            raise
+        status = "unknown"
+        error = {"code": exc.code, "detail": str(exc)}
+    data = row.data if isinstance(row.data, dict) else {}
+    activity = data.get("activity")
     return {
         "id": row.id,
         "template_id": row.template_id,
@@ -211,7 +222,8 @@ async def describe_instance(backend, row):
         "status": "stopped" if status == "missing" else status,
         "created_at": row.created_at,
         "updated_at": row.updated_at,
-        "last_active_at": (row.data or {}).get("activity", {}).get("last_seen_at"),
+        "last_active_at": activity.get("last_seen_at") if isinstance(activity, dict) else None,
+        **({"error": error} if error else {}),
     }
 
 
@@ -237,6 +249,10 @@ async def change_instance(backend, template_id, context_id, action):
             raise HTTPException(404, "Environment has not been created")
         if action == "delete":
             await delete_locked_instance(backend, row, spec)
+        elif action == "restart" and settings.backend == "virtman":
+            # Keep the validated intent and all mutations under the same locks.
+            await backend.restart_locked(template_id, context_id, spec)
+            return
         else:
             await stop_instance(backend, row.template_id, row.context_id)
             if action == "reset":

@@ -61,12 +61,34 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
                 a, b = generation("alice"), generation("bob")
                 self.assertTrue(a["api_key"] != b["api_key"])
                 self.assertNotEqual(a["uuid"], b["uuid"])
+                spec = (await client.get("/openapi.json", headers=headers("alice"))).raise_for_status().json()
+                self.assertIn("get", spec["paths"].get("/files/list", {}))
+                self.assertNotIn("securitySchemes", spec.get("components", {}))
                 socket_url = url.replace("http", "ws", 1) + "/events"
                 async with websockets.connect(socket_url, additional_headers=headers("alice"), proxy=None) as ws:
                     await ws.send(json.dumps({"type": "auth", "token": token}))
                     await ws.send(json.dumps({"type": "subscribe", "ports": True}))
                     self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 30))["type"], "ports:change")
+                async def reject_replacement(action, expected):
+                    missing = os.environ.get("VMN_LIVE_INVALID_IMAGE")
+                    if not missing:
+                        return
+                    (await client.patch(api, headers=admin, json={"image": missing})).raise_for_status()
+                    try:
+                        result = await client.post(api + "/" + action, headers=admin, json={"user_id": "alice"})
+                        self.assertEqual(result.status_code, 422)
+                        self.assertEqual(result.json()["code"], "invalid_request")
+                        self.assertEqual(generation("alice")["uuid"], a["uuid"])
+                        self.assertEqual(inspect("alice", a)["state"], expected)
+                        self.assertEqual((home / instance("alice") / "marker").read_text(), "alice")
+                    finally:
+                        (await client.patch(api, headers=admin, json={"image": images[0]})).raise_for_status()
+
+                invalid = await client.patch(api, headers=admin, json={"env": {"BAD-NAME": "x"}})
+                self.assertEqual(invalid.status_code, 422)
+                await reject_replacement("restart", "running")
                 (await client.post(api+"/stop", headers=admin, json={"user_id": "alice"})).raise_for_status()
+                await reject_replacement("start", "shutoff")
                 stopped = inspect("alice", a)
                 self.assertEqual(stopped["state"], "shutoff")
                 self.assertIsNone(stopped["ipv4"])

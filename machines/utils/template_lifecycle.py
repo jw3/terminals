@@ -14,6 +14,7 @@ from machines.utils.context import DEFAULT_CONTEXT_ID, normalize_context_id, get
 
 RESET_KEY = "reset"
 ACTIVITY_KEY = "activity"
+BOOT_KEY = "virtman_boot"
 
 
 def _utc_now() -> datetime:
@@ -251,7 +252,7 @@ async def mark_terminal_active(
             return False
 
         data = dict(state.data or {})
-        data[ACTIVITY_KEY] = {"last_seen_at": _iso(now)}
+        data[ACTIVITY_KEY] = {**(data.get(ACTIVITY_KEY) or {}), "last_seen_at": _iso(now)}
         state.data = data
         await session.commit()
 
@@ -259,6 +260,67 @@ async def mark_terminal_active(
 def terminal_last_active_at(state) -> datetime | None:
     activity = (state.data or {}).get(ACTIVITY_KEY) or {}
     return _parse_iso(activity.get("last_seen_at"))
+
+
+async def observe_terminal_boot(
+    key: str, generation: str, observation: dict, *,
+    started: bool = False, first_seen: float | None = None, pending: bool = False, row=None,
+) -> tuple[float, float]:
+    """Return the boot and idle baselines in epoch seconds under the instance lock.
+
+    A pending start records lifetime before readiness. Only authentication can
+    complete that start and grant its idle baseline. A sweep passes its row and
+    never signals readiness. Adoption cannot extend an existing boot's lifetime.
+    """
+    from machines.models.template import TemplateLifecycleState
+
+    now = _utc_now().replace(tzinfo=timezone.utc).timestamp()
+    observed = first_seen if first_seen is not None else now
+    stamp = observation.get("started_at")
+    try:
+        parsed = _parse_iso(stamp) if isinstance(stamp, str) else None
+    except ValueError:
+        parsed = None
+    authoritative = parsed.replace(tzinfo=timezone.utc).timestamp() if parsed else None
+    boot_id = observation.get("boot_id")
+    authenticated = row is None and not pending
+
+    async with async_session() as session:
+        if row is None:
+            row = await session.get(TemplateLifecycleState, key)
+        if row is None:
+            raise RuntimeError("Missing terminal lifecycle state")
+        prior = (row.data or {}).get(BOOT_KEY) or {}
+        # Older managed CLIs only expose the boot timestamp. A temporary loss
+        # of either observation cannot grant an additional lifetime.
+        comparable = bool(boot_id and prior.get("boot_id"))
+        changed = (
+            prior.get("generation") != generation
+            or (comparable and boot_id != prior["boot_id"])
+            or (started and not comparable and not prior.get("pending"))
+            or (not comparable and prior.get("authoritative")
+                and authoritative is not None and authoritative > prior["started_at"])
+        )
+        if changed:
+            since = authoritative if authoritative is not None else observed
+            boot = {"generation": generation, "started_at": since, "idle_since": since}
+            if started:
+                boot["pending"] = True
+        else:
+            boot = dict(prior)
+        if authenticated and boot.pop("pending", False):
+            boot["idle_since"] = now
+        if boot_id:
+            boot["boot_id"] = boot_id
+        if authoritative is not None:
+            boot.update(started_at=authoritative, authoritative=True)
+        if boot != prior:
+            # The reaper's snapshot may predate a reset schedule write under
+            # this same lock. Merge the new clock with the current persisted row.
+            current = await session.get(TemplateLifecycleState, key)
+            current.data = {**(current.data or {}), BOOT_KEY: boot}
+            await session.commit()
+        return boot["started_at"], boot["idle_since"]
 
 
 async def get_lifecycle_data(template_id: str) -> dict:

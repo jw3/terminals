@@ -1,0 +1,233 @@
+"""Exercise the catch-all proxy with isolated transports and loopback guests."""
+
+import asyncio
+import json
+import os
+import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import httpx
+import websockets
+from fastapi import FastAPI
+
+from machines.backends.errors import ManagedError, managed_error_response
+from machines.config import settings
+from machines.middleware import RequestIdMiddleware
+from machines.routers import proxy
+
+
+def guest(host="127.0.0.1", port=8000, key="guest-key"):
+    return dict(host=host, port=port, api_key=key)
+
+
+class ProxyTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.log = self.enterContext(patch.object(proxy, "logger"))
+        self.enterContext(patch.object(settings, "backend", "virtman"))
+        self.enterContext(patch.object(settings, "api_key", "server-key"))
+        self.enterContext(patch.object(proxy, "resolve_template_spec", AsyncMock(return_value={"scope": "user"})))
+        self.app = FastAPI(openapi_url=None)
+        self.app.add_middleware(RequestIdMiddleware)
+        self.app.add_exception_handler(ManagedError, managed_error_response)
+        self.app.include_router(proxy.router)
+        self.backend = self.app.state.backend = SimpleNamespace(
+            ensure_terminal=AsyncMock(return_value=guest()),
+            get_terminal_info=AsyncMock(return_value=guest()),
+            touch_activity=AsyncMock(),
+            invalidate_status=Mock(),
+        )
+        self.client = await self.enterAsyncContext(httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=self.app),
+            base_url="http://terminals.test",
+            headers={"Authorization": "Bearer server-key", "X-User-Id": "alice",
+                     "X-Machine-Template-Id": "guest", "X-Request-Id": "example-id"},
+        ))
+        self.addAsyncCleanup(proxy.close_proxy_client)
+
+    async def transport(self, handler):
+        client = await self.enterAsyncContext(httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+        self.enterContext(patch.object(proxy, "_get_proxy_client", AsyncMock(return_value=client)))
+
+    async def listener(self, handler):
+        server = await self.enterAsyncContext(await asyncio.start_server(handler, "127.0.0.1", 0))
+        return server.sockets[0].getsockname()[1]
+
+    async def test_guest_records_command_and_drops_connection(self):
+        receipts = []
+
+        async def drop(reader, writer):
+            await reader.readuntil(b"\r\n\r\n")
+            receipts.append(await reader.readexactly(7))
+            writer.close()
+            await writer.wait_closed()
+
+        first, replacement = await self.listener(drop), await self.listener(drop)
+        self.backend.ensure_terminal.side_effect = [guest(port=first), guest(port=replacement)]
+        response = await self.client.post("/execute?wait=true", content=b"command")
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(response.json()["code"], "execution_outcome_unknown")
+        self.assertIn("may have run", response.json()["detail"])
+        self.assertEqual(response.json()["request_id"], response.headers["x-request-id"])
+        self.assertEqual(receipts, [b"command"])
+        self.backend.ensure_terminal.assert_awaited_once()
+
+    async def test_ambiguous_submissions_across_backends(self):
+        received = []
+
+        def capture(request):
+            received.append(request.content)
+            raise fault("private upstream error")
+
+        await self.transport(capture)
+        for backend in ("docker", "kubernetes", "kubernetes-operator", "virtman"):
+            for method, path, fault, status in (
+                ("POST", "/execute", httpx.ReadError, 502),
+                ("POST", "/execute", httpx.ReadTimeout, 504),
+                ("POST", "/execute", httpx.RemoteProtocolError, 502),
+                ("PUT", "/files/write", httpx.WriteTimeout, 504),
+                ("DELETE", "/files/list", httpx.WriteError, 502),
+                ("GET", "/unknown", httpx.ReadError, 502),
+            ):
+                with self.subTest(backend=backend, method=method, fault=fault):
+                    settings.backend = backend
+                    received.clear()
+                    response = await self.client.request(method, path, content=b"private command")
+                    self.assertEqual(received, [b"private command"])
+                    self.assertEqual(response.status_code, status)
+                    self.assertEqual(response.json()["code"], "execution_outcome_unknown")
+                    self.assertEqual(response.json()["request_id"], "example-id")
+                    self.assertNotIn("private", response.text)
+        self.assertNotIn("private", str(self.log.mock_calls))
+        self.assertNotIn("guest-key", str(self.log.mock_calls))
+
+    async def test_retry_before_submission_and_after_safe_read_failure(self):
+        attempts = []
+
+        def retry(request):
+            attempts.append((request.url.host, request.headers["authorization"]))
+            if len(attempts) == 1:
+                raise fault("upstream failure")
+            return httpx.Response(200, content=b"ready")
+
+        await self.transport(retry)
+        for method, path, fault in (("POST", "/execute", httpx.ConnectError),
+                                    ("GET", "/files/cwd", httpx.RemoteProtocolError),
+                                    ("GET", "/files/view", httpx.ReadError)):
+            with self.subTest(method=method, path=path), patch.object(proxy.asyncio, "sleep", AsyncMock()):
+                attempts.clear()
+                self.backend.ensure_terminal.side_effect = [guest(), guest("127.0.0.2", key="new-key")]
+                response = await self.client.request(method, path)
+                self.assertEqual(response.content, b"ready")
+                self.assertEqual(attempts, [("127.0.0.1", "Bearer guest-key"), ("127.0.0.2", "Bearer new-key")])
+
+    async def test_readiness_does_not_provision_and_uploads_are_one_shot(self):
+        async def chunks():
+            yield b"file"
+
+        failed = Mock(side_effect=httpx.ConnectError("refused"))
+        await self.transport(failed)
+        with patch.object(settings, "replay_body_limit", 2):
+            for content in (chunks(), b"file"):
+                response = await self.client.post("/files/write", content=content)
+                self.assertEqual(response.json()["code"], "upstream_unreachable")
+        response = await self.client.get("/system/info")
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual(self.backend.ensure_terminal.await_count, 2)
+        self.backend.get_terminal_info.assert_awaited_once()
+        self.assertEqual(failed.call_count, 3)
+
+    async def test_truncated_stream_closes_without_replay(self):
+        class Truncated(httpx.AsyncByteStream):
+            closed = False
+
+            async def __aiter__(self):
+                yield b"partial"
+                raise httpx.ReadError("private upstream message")
+
+            async def aclose(self):
+                self.closed = True
+
+        body = Truncated()
+        sent = Mock(return_value=httpx.Response(200, stream=body))
+        await self.transport(sent)
+        with self.assertRaisesRegex(RuntimeError, "execution_outcome_unknown"):
+            await self.client.post("/execute", content=b"command")
+        self.assertTrue(body.closed)
+        sent.assert_called_once()
+        self.assertIn("execution_outcome_unknown", str(self.log.warning.call_args))
+        self.assertIn("example-id", str(self.log.warning.call_args))
+        self.assertNotIn("private", str(self.log.warning.call_args))
+
+    async def test_managed_errors_survive_re_resolution(self):
+        self.backend.ensure_terminal.side_effect = [guest(), ManagedError("ownership_conflict")]
+        await self.transport(Mock(side_effect=httpx.ConnectError("refused")))
+        with patch.object(proxy.asyncio, "sleep", AsyncMock()):
+            response = await self.client.post("/execute")
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.json()["code"], "ownership_conflict")
+
+    async def test_virtman_http_discovery_and_websocket_bypass_environment_proxy(self):
+        proxied = []
+        requests = []
+
+        async def handler(reader, writer):
+            headers = await reader.readuntil(b"\r\n\r\n")
+            via_proxy = writer.get_extra_info("sockname")[1] == proxy_port
+            (proxied if via_proxy else requests).append(headers)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+        proxy_port = await self.listener(handler)
+        origin_port = await self.listener(handler)
+        env = {}
+        for protocol in ("http", "https", "ws", "wss", "all", "no"):
+            value = "" if protocol == "no" else f"http://127.0.0.1:{proxy_port}"
+            env[protocol + "_proxy"] = env[protocol.upper() + "_PROXY"] = value
+        self.enterContext(patch.dict(os.environ, env))
+        self.backend.ensure_terminal.return_value = guest(port=origin_port)
+        for path in ("/files/cwd", "/openapi.json"):
+            self.assertEqual((await self.client.get(path)).json(), {})
+        self.assertEqual(len(requests), 2)
+        self.assertTrue(all(b"authorization: bearer guest-key" in req.lower() for req in requests))
+
+        auth = []
+        messages = []
+        frames = asyncio.Queue()
+        for frame in (' { "type": "ping" } ', '{"type":"pong"}', 'data', b'\x00'):
+            frames.put_nowait({"type": "websocket.receive", "bytes" if isinstance(frame, bytes) else "text": frame})
+
+        async def socket_handler(conn):
+            auth.append(json.loads(await conn.recv()))
+            for _ in range(4):
+                messages.append(await conn.recv())
+            await conn.send('{"type": "pong"}')
+            await conn.send(b"hello")
+
+        server = await self.enterAsyncContext(await websockets.serve(socket_handler, "127.0.0.1", 0))
+        self.backend.ensure_terminal.return_value = guest(port=server.sockets[0].getsockname()[1])
+        ws = SimpleNamespace(
+            app=self.app, headers={}, query_params={}, state=SimpleNamespace(auth={"type": "auth"}),
+            receive=frames.get, send_bytes=AsyncMock(), send_text=AsyncMock(), close=AsyncMock(),
+        )
+        await asyncio.wait_for(proxy._relay_websocket(ws, "events", "alice", template_id="guest"), 5)
+        self.assertEqual([item["token"] for item in auth], ["guest-key"])
+        self.assertEqual(messages, [' { "type": "ping" } ', '{"type":"pong"}', 'data', b'\x00'])
+        ws.send_text.assert_awaited_once_with('{"type": "pong"}')
+        ws.send_bytes.assert_awaited_once_with(b"hello")
+        self.assertEqual(self.backend.touch_activity.await_count, 3)
+        self.assertEqual(proxied, [])
+
+        # Same origin, different backend. Prove the proxy is active and the
+        # direct connection pool isn't shared with environment-aware clients.
+        settings.backend = "docker"
+        self.backend.ensure_terminal.return_value = guest(port=origin_port, key="docker-key")
+        await self.client.get("/files/cwd")
+        self.assertEqual(len(proxied), 1)
+        self.assertNotIn(b"guest-key", proxied[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

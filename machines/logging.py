@@ -79,5 +79,5 @@ def setup_logging() -> None:
     if settings.backend == "virtman":
         # Wire-level diagnostics can include proxy authorization headers and WS auth frames.
         logging.getLogger("uvicorn.error").setLevel(logging.INFO)
-        for name in ("websockets", "uvicorn.protocols.websockets", "httpcore", "aiosqlite", "sqlalchemy.engine"):
+        for name in ("websockets", "uvicorn.protocols.websockets", "httpx", "httpcore", "aiosqlite", "sqlalchemy.engine"):
             logging.getLogger(name).setLevel(logging.WARNING)

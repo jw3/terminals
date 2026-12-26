@@ -8,6 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from machines.config import settings
 from machines.backends.base import ProvisioningError
+from machines.backends.errors import ManagedError
 from machines.db.session import async_session
 from machines.routers.auth import verify_admin_api_key
 from machines.utils.template_lifecycle import (
@@ -91,6 +92,11 @@ def _clamp_template(data: dict) -> dict:
     if removed:
         raise HTTPException(422, "Use scope instead of legacy allocation fields")
     result = {k: v for k, v in data.items() if v is not None}
+    if settings.backend == "virtman":
+        from machines.backends.virtman import configuration
+        from machines.utils.template_specs import merge_template_defaults
+        configuration(merge_template_defaults(result))
+        return result
     try:
         resolve_network_profile(result, settings.backend)
     except ProvisioningError as exc:
@@ -141,13 +147,6 @@ def _clamp_template(data: dict) -> dict:
                 detail=f"Image '{result['image']}' not in allowed list",
             )
 
-    if settings.backend == "virtman":
-        from machines.backends.virtman import configuration
-        from machines.utils.template_specs import merge_template_defaults
-        try:
-            configuration(merge_template_defaults(result))
-        except (ProvisioningError, ValueError) as exc:
-            raise HTTPException(422, str(exc)) from exc
     return result
 
 
@@ -299,6 +298,8 @@ async def start_environment(template_id: str, body: InstanceContext, request: Re
     context, _ = await context_for(template_id, body)
     try:
         await request.app.state.backend.ensure_terminal(template_id=template_id, context_id=context)
+    except ManagedError:
+        raise
     except ProvisioningError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"ok": True}

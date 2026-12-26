@@ -145,7 +145,7 @@ class Backend(ABC):
             if template_id is not None:
                 query = query.where(TemplateLifecycleState.template_id == template_id)
             rows = list(await session.scalars(query.order_by(TemplateLifecycleState.created_at)))
-        return [await describe_instance(self, row) for row in rows]
+        return [await describe_instance(self, row, inventory=True) for row in rows]
 
     def start_reaper(self):
         if self._reaper_task is None:
@@ -174,6 +174,7 @@ class Backend(ABC):
         return self._instances.get(row.id)
 
     async def _reap_idle(self):
+        from fastapi import HTTPException
         from sqlalchemy import select
         from machines.db.session import async_session
         from machines.models.template import TemplateLifecycleState
@@ -183,8 +184,15 @@ class Backend(ABC):
                 select(TemplateLifecycleState.template_id, TemplateLifecycleState.id)
             )).all()
         for template_id, key in keys:
+            locked = False
             try:
-                async with instance_lock("template:" + template_id, shared=True), instance_lock(key):
+                # A slow boot in one environment must not delay cleanup of its
+                # neighbors. Retry lock contention on the next sweep.
+                async with (
+                    instance_lock("template:" + template_id, shared=True, timeout=0.001),
+                    instance_lock(key, timeout=0.001),
+                ):
+                    locked = True
                     async with async_session() as session:
                         row = await session.get(TemplateLifecycleState, key)
                         if row is None:
@@ -207,14 +215,26 @@ class Backend(ABC):
                                 continue
                         if await self._apply_due_reset(row.template_id, row.context_id, spec):
                             continue
+                        idle = current_spec.get("idle_timeout_minutes", settings.idle_timeout_minutes)
+                        lifetime = current_spec.get("max_lifetime_minutes", settings.max_lifetime_minutes)
+                        idle_enabled = type(idle) is int and idle > 0
+                        lifetime_enabled = type(lifetime) is int and lifetime > 0
+                        if not (idle_enabled or lifetime_enabled):
+                            continue
                         info = await self._reaper_info(row)
                         if not info:
                             continue
-                        active_at = last_active.replace(tzinfo=timezone.utc).timestamp() if last_active else time.time()
-                        idle = spec.get("idle_timeout_minutes", settings.idle_timeout_minutes)
-                        lifetime = spec.get("max_lifetime_minutes", settings.max_lifetime_minutes)
-                        expired = lifetime and lifetime > 0 and time.time() - info.get("started_at", time.time()) >= lifetime * 60
-                        if expired or (idle and idle > 0 and time.time() - active_at >= idle * 60):
+                        started_at = info.get("started_at")
+                        if started_at is None:
+                            started_at = row.created_at.replace(tzinfo=timezone.utc).timestamp()
+                        active_at = info.get("idle_since", started_at)
+                        if last_active:
+                            active_at = max(active_at, last_active.replace(tzinfo=timezone.utc).timestamp())
+                        now = time.time()
+                        expired = lifetime_enabled and now - started_at >= lifetime * 60
+                        if expired or (idle_enabled and now - active_at >= idle * 60):
                             await stop_instance(self, row.template_id, row.context_id)
-            except Exception:
+            except Exception as exc:
+                if not locked and isinstance(exc, HTTPException) and exc.status_code == 409:
+                    continue
                 log.exception("Failed lifecycle sweep for %s", key)

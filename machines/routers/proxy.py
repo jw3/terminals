@@ -5,6 +5,7 @@ The template's stored scope determines the instance; paths mirror Open Terminal.
 """
 
 import asyncio
+import inspect
 import json
 from dataclasses import dataclass
 from typing import Optional
@@ -19,6 +20,7 @@ from loguru import logger
 from starlette.background import BackgroundTask
 
 from machines.backends.base import ProvisioningError
+from machines.backends.errors import ManagedError, request_id
 from machines.config import settings
 from machines.utils.context import (
     CONTEXT_HEADERS, TEMPLATE_HEADERS, CHAT_HEADERS, MODEL_HEADERS, terminal_identity, get_terminal_id,
@@ -33,14 +35,18 @@ router = APIRouter()
 # Proxy client
 # ---------------------------------------------------------------------------
 
-_proxy_clients: dict[tuple[str, int], httpx.AsyncClient] = {}
-
+_proxy_clients: dict[tuple[str, int, bool], httpx.AsyncClient] = {}
+# websockets 14 always connects directly. Later versions accept a proxy option.
+_WS_SUPPORTS_PROXY = "proxy" in inspect.signature(websockets.connect).parameters
 
 
 async def _get_proxy_client(host: str, port: int) -> httpx.AsyncClient:
-    client = _proxy_clients.pop((host, port), None)
+    trust_env = settings.backend != "virtman"
+    key = (host, port, trust_env)
+    client = _proxy_clients.pop(key, None)
     if client is None:
         client = httpx.AsyncClient(
+            trust_env=trust_env,
             timeout=httpx.Timeout(
                 connect=settings.proxy_connect_timeout_seconds,
                 read=settings.proxy_read_timeout_seconds,
@@ -53,7 +59,7 @@ async def _get_proxy_client(host: str, port: int) -> httpx.AsyncClient:
                 keepalive_expiry=30.0,
             ),
         )
-    _proxy_clients[(host, port)] = client
+    _proxy_clients[key] = client
     if len(_proxy_clients) > 1200:
         await _proxy_clients.pop(next(iter(_proxy_clients))).aclose()
     return client
@@ -141,6 +147,8 @@ async def _resolve_instance(
         )
     except TemplateNotFoundError as exc:
         raise HTTPException(404, "Template not found") from exc
+    except ManagedError:
+        raise
     except ProvisioningError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if info is None:
@@ -158,18 +166,53 @@ async def _try_resolve_instance(
     """Like _resolve_instance, but returns None instead of raising (except HTTP errors, if asked)."""
     try:
         return await _resolve_instance(conn, user_id, template_id=template_id, context_id=context_id)
-    except HTTPException:
+    except (HTTPException, ManagedError):
         if reraise_http:
             raise
         logger.error("Re-resolving machine for user {} was rejected", user_id)
     except Exception as exc:
-        logger.error("Could not re-resolve machine for user {}: {}", user_id, exc)
+        logger.error("Could not re-resolve machine for user {}: {}", user_id, type(exc).__name__)
     return None
 
 
 # ---------------------------------------------------------------------------
 # Internal proxy helper
 # ---------------------------------------------------------------------------
+
+# New routes are single-submission by default, even when their body is buffered.
+_SAFE_READ_PATHS = frozenset({
+    "files/cwd", "files/list", "files/stat", "files/view", "openapi.json", "system/info",
+})
+
+
+def _proxy_failure(rid: str, exc: httpx.TransportError, *, unknown: bool) -> JSONResponse:
+    timeout = isinstance(exc, httpx.TimeoutException)
+    if unknown:
+        code = "execution_outcome_unknown"
+        detail = "The operation may have run. Check its effects before retrying."
+    elif timeout:
+        code, detail = "upstream_timeout", "Upstream response timed out"
+    else:
+        code, detail = "upstream_unreachable", "Machine is unreachable"
+    logger.warning("Proxy failure request_id={!r} code={} type={}", rid, code, type(exc).__name__)
+    return JSONResponse(
+        status_code=504 if timeout else 502,
+        content={"code": code, "request_id": rid, "detail": detail, "error": detail},
+    )
+
+
+async def _response_bytes(response: httpx.Response, rid: str, safe_read: bool):
+    try:
+        async for chunk in response.aiter_bytes():
+            yield chunk
+    except httpx.HTTPError as exc:
+        # Response headers are already committed. A normal end-of-stream would
+        # turn a truncated result into an apparently successful operation.
+        code = "upstream_stream_interrupted" if safe_read else "execution_outcome_unknown"
+        logger.warning("Proxy stream interrupted request_id={!r} code={} type={}", rid, code, type(exc).__name__)
+        raise RuntimeError(code) from None
+    finally:
+        await response.aclose()
 
 
 async def _proxy_request(
@@ -191,13 +234,8 @@ async def _proxy_request(
         existing_only=existing_only,
     )
 
-    target_url = f"http://{instance.host}:{instance.port}/{path}"
-    if request.query_params:
-        target_url += f"?{request.query_params}"
-
+    rid = request_id(request)
     headers = dict(request.headers)
-    # Replace auth with the instance's own API key.
-    headers["authorization"] = f"Bearer {instance.api_key}"
     # Remove hop-by-hop / routing headers.
     for name in ("host", "transfer-encoding", "connection", "x-user-id",
                  *CONTEXT_HEADERS, *TEMPLATE_HEADERS, *CHAT_HEADERS, *MODEL_HEADERS):
@@ -218,11 +256,14 @@ async def _proxy_request(
     )
     body = None if stream_body else await request.body()
 
-    client = await _get_proxy_client(instance.host, instance.port)
-
-    # Retry on connection errors — the container may still be starting.
-    max_retries = 1 if stream_body or existing_only else 5
-    for attempt in range(max_retries):
+    safe_read = request.method in {"GET", "HEAD"} and path.rstrip("/") in _SAFE_READ_PATHS
+    max_attempts = 1 if stream_body or existing_only else 5
+    for attempt in range(max_attempts):
+        client = await _get_proxy_client(instance.host, instance.port)
+        target_url = f"http://{instance.host}:{instance.port}/{path}"
+        if request.query_params:
+            target_url += f"?{request.query_params}"
+        headers["authorization"] = f"Bearer {instance.api_key}"
         try:
             content = request.stream() if stream_body else body
             upstream_resp = await client.send(
@@ -235,67 +276,20 @@ async def _proxy_request(
                 stream=True,
             )
             break
-        except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        except httpx.TransportError as exc:
             request.app.state.backend.invalidate_status(template_id, context_id)
-            if attempt < max_retries - 1:
-                logger.debug("Proxy attempt {} to {} failed ({}), retrying...", attempt + 1, target_url, e)
+            # Only connection setup proves the guest hasn't received a command.
+            # Read, write and protocol failures can occur after it ran.
+            before_send = isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+            stale_read = safe_read and isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError))
+            if attempt + 1 >= max_attempts or not (before_send or stale_read):
+                return _proxy_failure(rid, exc, unknown=not (safe_read or before_send))
+            logger.debug("Retrying proxy request_id={!r} attempt={} type={}", rid, attempt + 1, type(exc).__name__)
+            if before_send:
                 await asyncio.sleep(1)
-                instance = await _try_resolve_instance(request, user_id, template_id, context_id)
-                if instance is not None:
-                    target_url = f"http://{instance.host}:{instance.port}/{path}"
-                    if request.query_params:
-                        target_url += f"?{request.query_params}"
-                    headers["authorization"] = f"Bearer {instance.api_key}"
-                    client = await _get_proxy_client(instance.host, instance.port)
-                    continue
-            else:
-                logger.error("Proxy request to {} failed after {} retries: {}", target_url, max_retries, e)
-            return Response(
-                content='{"error": "Machine is unreachable"}',
-                status_code=502,
-                media_type="application/json",
-            )
-        except httpx.ReadTimeout as e:
-            logger.warning(
-                "Proxy request to {} timed out waiting for upstream response: {}",
-                target_url,
-                e,
-            )
-            return Response(
-                content='{"error": "Upstream response timed out"}',
-                status_code=504,
-                media_type="application/json",
-            )
-        except (httpx.RemoteProtocolError, httpx.ReadError) as e:
-            request.app.state.backend.invalidate_status(
-                template_id, context_id
-            )
-            if attempt < max_retries - 1:
-                logger.debug(
-                    "Proxy attempt {} to {} hit a stale upstream connection ({}), retrying...",
-                    attempt + 1,
-                    target_url,
-                    e,
-                )
-                instance = await _try_resolve_instance(request, user_id, template_id, context_id)
-                if instance is None:
-                    return Response(
-                        content='{"error": "Upstream connection failed"}',
-                        status_code=502,
-                        media_type="application/json",
-                    )
-                target_url = f"http://{instance.host}:{instance.port}/{path}"
-                if request.query_params:
-                    target_url += f"?{request.query_params}"
-                headers["authorization"] = f"Bearer {instance.api_key}"
-                client = await _get_proxy_client(instance.host, instance.port)
-            else:
-                logger.error("Proxy request to {} failed after {} retries: {}", target_url, max_retries, e)
-                return Response(
-                    content='{"error": "Upstream connection failed"}',
-                    status_code=502,
-                    media_type="application/json",
-                )
+            instance = await _try_resolve_instance(request, user_id, template_id, context_id)
+            if instance is None:
+                return _proxy_failure(rid, exc, unknown=False)
 
     # Strip hop-by-hop from response.
     response_headers = dict(upstream_resp.headers)
@@ -303,7 +297,7 @@ async def _proxy_request(
         response_headers.pop(h, None)
 
     return StreamingResponse(
-        content=upstream_resp.aiter_bytes(),
+        content=_response_bytes(upstream_resp, rid, safe_read),
         status_code=upstream_resp.status_code,
         headers=response_headers,
         background=BackgroundTask(upstream_resp.aclose),
@@ -338,7 +332,7 @@ async def _fetch_spec_with_retry(instance: InstanceInfo) -> dict:
         except Exception as e:
             last_err = e
             if attempt < _SPEC_FETCH_RETRIES - 1:
-                logger.debug("Spec fetch attempt {} failed ({}), retrying...", attempt + 1, e)
+                logger.debug("Spec fetch attempt {} failed ({}), retrying...", attempt + 1, type(e).__name__)
                 await asyncio.sleep(_SPEC_FETCH_DELAY)
     raise last_err
 
@@ -397,6 +391,16 @@ async def proxy(path: str, request: Request, background_tasks: BackgroundTasks,
 # ---------------------------------------------------------------------------
 
 
+def _is_keepalive(frame) -> bool:
+    # Terminal bytes remain opaque. Only inspect small JSON control messages.
+    if not isinstance(frame, str) or len(frame) > 256 or not frame.lstrip().startswith("{"):
+        return False
+    try:
+        return json.loads(frame) in ({"type": "ping"}, {"type": "pong"})
+    except ValueError:
+        return False
+
+
 async def _validate_ws_auth(
     ws: WebSocket, user_id: str
 ) -> Optional[str]:
@@ -449,7 +453,7 @@ async def _relay_websocket(
             ws, user_id, template_id=template_id, context_id=context_id
         )
     except Exception as e:
-        logger.error("Failed to resolve instance for WS: {}", e)
+        logger.error("Failed to resolve instance for WS: {}", type(e).__name__)
         await ws.close(code=4003, reason="Failed to resolve machine")
         return
 
@@ -466,6 +470,7 @@ async def _relay_websocket(
                 additional_headers={"X-Session-Id": ws.headers.get("x-session-id", "")},
                 compression="deflate" if settings.ws_compression else None,
                 max_size=20 * 1024 * 1024,
+                **({"proxy": None} if settings.backend == "virtman" and _WS_SUPPORTS_PROXY else {}),
             )
             break
         except (
@@ -475,13 +480,13 @@ async def _relay_websocket(
         ) as e:
             ws.app.state.backend.invalidate_status(template_id, context_id)
             if attempt < max_retries - 1:
-                logger.debug("WS connect attempt {} to {} failed ({}), retrying...", attempt + 1, upstream_url, e)
+                logger.debug("WS connect attempt {} failed ({}), retrying...", attempt + 1, type(e).__name__)
                 await asyncio.sleep(1)
                 instance = await _try_resolve_instance(ws, user_id, template_id, context_id, reraise_http=False)
                 if instance is not None:
                     continue
             else:
-                logger.error("WS connect to {} failed after {} retries: {}", upstream_url, max_retries, e)
+                logger.error("WS connect failed after {} attempts: {}", max_retries, type(e).__name__)
             await ws.close(code=4003, reason="Machine is unreachable")
             return
 
@@ -506,25 +511,25 @@ async def _relay_websocket(
                         msg = await ws.receive()
                         if msg["type"] == "websocket.disconnect":
                             break
-                        if msg.get("text") != '{"type":"ping"}':
-                            await _touch_activity(backend, template_id, context_id)
-                        if "bytes" in msg and msg["bytes"]:
-                            await upstream.send(msg["bytes"])
-                        elif "text" in msg and msg["text"]:
-                            await upstream.send(msg["text"])
+                        frame = msg.get("bytes") or msg.get("text")
+                        if frame:
+                            if not _is_keepalive(frame):
+                                await _touch_activity(backend, template_id, context_id)
+                            await upstream.send(frame)
                 except Exception as e:
-                    logger.debug("client→upstream closed: {}", e)
+                    logger.debug("client→upstream closed: {}", type(e).__name__)
 
             async def _upstream_to_client():
                 try:
                     async for message in upstream:
-                        await _touch_activity(backend, template_id, context_id)
+                        if message and not _is_keepalive(message):
+                            await _touch_activity(backend, template_id, context_id)
                         if isinstance(message, bytes):
                             await ws.send_bytes(message)
                         else:
                             await ws.send_text(message)
                 except Exception as e:
-                    logger.debug("upstream→client closed: {}", e)
+                    logger.debug("upstream→client closed: {}", type(e).__name__)
 
             tasks = [
                 asyncio.create_task(_client_to_upstream()),
@@ -544,7 +549,7 @@ async def _relay_websocket(
                 except Exception:
                     pass
     except Exception as e:
-        logger.error("Machine WebSocket proxy error: {}", e)
+        logger.error("Machine WebSocket proxy error: {}", type(e).__name__)
 
 
 @router.websocket("/{path:path}")

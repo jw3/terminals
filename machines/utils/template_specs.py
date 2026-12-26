@@ -22,8 +22,16 @@ def merge_template_defaults(template_data: dict) -> dict:
     if image:
         defaults["image"] = image
     result = {**defaults, **{k: v for k, v in template_data.items() if v is not None}}
+    if settings.backend == "virtman":
+        # Preserve explicit requests for strict validation. Silently trimming a
+        # disk or CPU setting on read could trigger an unintended replacement.
+        for field, cap in (("cpu_limit", settings.max_cpu), ("memory_limit", settings.max_memory),
+                           ("storage", settings.max_storage)):
+            if cap:
+                result.setdefault(field, cap)
+        return result
     # An empty Kubernetes storage size selects ephemeral storage (no PVC request).
-    storage_cap = settings.max_storage if settings.backend in ("virtman", "docker") or result.get("storage") else ""
+    storage_cap = settings.max_storage if settings.backend == "docker" or result.get("storage") else ""
     # Enforce current caps at provisioning time, including for older templates.
     for field, cap, parse in (
         ("cpu_limit", settings.max_cpu, parse_cpu_nanos),

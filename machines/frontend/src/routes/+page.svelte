@@ -3,6 +3,10 @@
 	let token = $state('');
 	let templates = $state<any[]>([]);
 	let environments = $state<any[]>([]);
+	let inventoryCurrent = $state(false);
+	const unverifiedTemplates = $derived(new Set(
+		environments.filter(row => row.status === 'unknown').map(row => row.template_id)
+	));
 	let error = $state('');
 	let busy = $state(false);
 	let editing = $state<any>(null);
@@ -15,11 +19,18 @@
 	async function api(path: string, method = 'GET', body: unknown = undefined) {
 		const response = await fetch(`/api/v1/machines${path}`, {method, headers: {Authorization: `Bearer ${token}`, ...(body !== undefined ? {'Content-Type': 'application/json'} : {})}, ...(body !== undefined ? {body: JSON.stringify(body)} : {})});
 		const data = await response.json();
-		if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : 'Request failed');
+		if (!response.ok) {
+			const detail = typeof data.detail === 'string' ? data.detail : 'Request failed';
+			throw new Error(data.request_id ? `${detail} (request ${data.request_id})` : detail);
+		}
 		return data;
 	}
 	async function run(work: () => Promise<void>) {busy = true; error = ''; try {await work();} catch(e) {error = String(e);} finally {busy = false;}}
-	async function load() { [templates, environments] = await Promise.all([api('/templates'), api('')]); }
+	async function load() {
+		inventoryCurrent = false;
+		[templates, environments] = await Promise.all([api('/templates'), api('')]);
+		inventoryCurrent = true;
+	}
 	async function edit(template: any = null) {
 		await run(async () => {
 			editing = template ?? {id: crypto.randomUUID(), fresh: true, data: {name: '', scope: null}};
@@ -48,11 +59,13 @@
 	}
 	function context(row: any) {const [scope, ...parts] = row.context_id.split(':'); return {user_id: 'admin', ...(scope === 'user' ? {user_id: parts.join(':')} : scope === 'chat' ? {chat_id: parts.join(':')} : scope === 'model' ? {model_id: parts.join(':')} : {})};}
 	async function action(row: any, action: string) {
+		if (busy || !inventoryCurrent || row.status === 'unknown') return;
 		const prompts: Record<string, string> = {restart: 'Stop running work and start again? Files are kept.', stop: 'Stop running work? Files are kept.', reset: 'Remove files and running work for everyone using this environment?', delete: 'Remove files and running work for everyone using this environment?'};
 		if (action !== 'start' && !confirm(prompts[action])) return;
 		await run(async () => {await api(`/templates/${encodeURIComponent(row.template_id)}/${action === 'delete' ? 'instance' : action}`, action === 'delete' ? 'DELETE' : 'POST', context(row)); await load();});
 	}
 	async function remove(template: any) {
+		if (busy || !inventoryCurrent || unverifiedTemplates.has(template.id)) return;
 		const count = environments.filter(row => row.template_id === template.id).length;
 		if (!confirm(`Delete ${template.data.name ?? template.id} and ${count} environments, including their files?`)) return;
 		await run(async () => {await api(`/templates/${encodeURIComponent(template.id)}`, 'DELETE'); await load();});
@@ -80,10 +93,69 @@
 			<label class="block text-sm">Retention in minutes<input class={input} type="number" min="1" step="1" required bind:value={customMinutes} /></label>
 		{/if}
 		<p id="retention-help" class="text-sm text-gray-600 dark:text-gray-400">After this much inactivity, the machine and its workspace files are deleted. This applies to existing workspaces. Choose Never to keep them indefinitely.</p>
-		<label class="block text-sm">Instance configuration<textarea class={`${input} font-mono`} rows="8" bind:value={configuration} /></label>
-		<label class="block text-sm">Lifecycle schedule<textarea class={`${input} font-mono`} rows="4" bind:value={lifecycle} /></label>
+		<label class="block text-sm">Instance configuration<textarea class={`${input} font-mono`} rows="8" bind:value={configuration}></textarea></label>
+		<label class="block text-sm">Lifecycle schedule<textarea class={`${input} font-mono`} rows="4" bind:value={lifecycle}></textarea></label>
 		<div class="flex justify-end"><button type="button" class={button} onclick={() => editing = null}>Cancel</button><button class={button} disabled={busy}>Save</button></div>
 	</form>{/if}
-	<section><h2 class="mb-3 font-medium">Templates</h2><div class="space-y-2">{#each templates as template (template.id)}<div class="flex items-center justify-between rounded-xl border border-gray-200 p-3 dark:border-gray-800"><div><p class="text-sm">{template.data.name ?? template.id}</p><p class="text-xs text-gray-500">{template.data.scope ?? 'None'} · {template.data.image ?? 'Server default'}</p></div><div><button class={button} disabled={busy} onclick={() => edit(template)}>Configure</button><button class={button} disabled={busy} onclick={() => remove(template)}>Delete machine</button></div></div>{:else}<p class="text-sm text-gray-500">No templates yet.</p>{/each}</div></section>
-	<section><h2 class="mb-3 font-medium">Environments</h2><div class="space-y-2">{#each environments as row (row.id)}<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 p-3 dark:border-gray-800"><div><p class="text-sm">{templates.find(t => t.id === row.template_id)?.data.name ?? row.template_id}</p><p class="text-xs text-gray-500">{row.context_id} · {row.status}</p></div><div>{#if row.status === 'running'}<button class={button} disabled={busy} onclick={() => action(row, 'restart')}>Restart</button><button class={button} disabled={busy} onclick={() => action(row, 'stop')}>Stop</button>{:else}<button class={button} disabled={busy} onclick={() => action(row, 'start')}>Start</button>{/if}<button class={button} disabled={busy} onclick={() => action(row, 'reset')}>Reset</button><button class={button} disabled={busy} onclick={() => action(row, 'delete')}>Delete environment</button></div></div>{:else}<p class="text-sm text-gray-500">No environments created.</p>{/each}</div></section>
+	<section>
+		<h2 class="mb-3 font-medium">Templates</h2>
+		<div class="space-y-2">
+			{#each templates as template (template.id)}
+				{@const unverified = unverifiedTemplates.has(template.id)}
+				<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 p-3 dark:border-gray-800">
+					<div>
+						<p class="text-sm">{template.data.name ?? template.id}</p>
+						<p class="text-xs text-gray-500">{template.data.scope ?? 'None'} · {template.data.image ?? 'Server default'}</p>
+						{#if unverified}
+							<p class="text-sm text-amber-800 dark:text-amber-300">Verify all environments before deleting this machine.</p>
+						{/if}
+					</div>
+					<div>
+						<button class={button} disabled={busy} onclick={() => edit(template)}>Configure</button>
+						<button class={button} disabled={busy || !inventoryCurrent || unverified} onclick={() => remove(template)}>Delete machine</button>
+					</div>
+				</div>
+			{:else}
+				<p class="text-sm text-gray-500">No templates yet.</p>
+			{/each}
+		</div>
+	</section>
+	<section>
+		<div class="mb-3 flex items-center justify-between">
+			<h2 class="font-medium">Environments</h2>
+			<button class={button} disabled={busy} onclick={() => run(load)}>Refresh</button>
+		</div>
+		{#if !busy && !inventoryCurrent && environments.length}
+			<p class="mb-3 text-sm text-amber-800 dark:text-amber-300">Showing the last known state. Refresh before making changes.</p>
+		{/if}
+		<div class="space-y-2">
+			{#each environments as row (row.id)}
+				{@const unknown = row.status === 'unknown'}
+				{@const disabled = busy || !inventoryCurrent || unknown}
+				<div class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-200 p-3 dark:border-gray-800">
+					<div>
+						<p class="text-sm">{templates.find(t => t.id === row.template_id)?.data.name ?? row.template_id}</p>
+						<p class="text-xs text-gray-500">{row.context_id} · {row.status}</p>
+						{#if unknown}
+							<p role="status" class="text-sm text-amber-800 dark:text-amber-300">
+								{row.error?.detail ?? 'Could not verify this environment.'} Refresh to check again.
+							</p>
+						{/if}
+					</div>
+					<div>
+						{#if row.status === 'running'}
+							<button class={button} disabled={disabled} onclick={() => action(row, 'restart')}>Restart</button>
+							<button class={button} disabled={disabled} onclick={() => action(row, 'stop')}>Stop</button>
+						{:else if !unknown}
+							<button class={button} disabled={disabled} onclick={() => action(row, 'start')}>Start</button>
+						{/if}
+						<button class={button} disabled={disabled} onclick={() => action(row, 'reset')}>Reset</button>
+						<button class={button} disabled={disabled} onclick={() => action(row, 'delete')}>Delete environment</button>
+					</div>
+				</div>
+			{:else}
+				<p class="text-sm text-gray-500">No environments created.</p>
+			{/each}
+		</div>
+	</section>
 </main>

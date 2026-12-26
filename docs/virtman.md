@@ -5,7 +5,8 @@ Run Terminals as a dedicated Linux service account on the KVM host. Each templat
 ## Host and guest
 
 - Install a Virtman build with `vmn managed`, local libvirt/QEMU, virtiofsd, qemu-img and genisoimage, mkisofs or xorrisofs. Use the service account’s libvirt access and Virtman configuration for every worker. The initial backend supports local QEMU system or session URIs with an active network named `default` providing IPv4 DHCP.
-- Allow the Terminals service to use Linux `memfd_create`. The adapter supplies the private ensure request on stdin from an anonymous memory file. Inspect, stop and retire read from `/dev/null`. This lets a fast command return its result even if it exits before the event loop resumes.
+- Use Virtman 0.1.17 or a compatible build. Check `vmn managed validate --help` for `--incumbent-uuid` before deploying this adapter. From the paired Virtman checkout run `cargo build --locked --release --bin vmn --bin vmn-terminal` and select the binaries under `target/release/`. A missing or incompatible validation command blocks a restart or replacement before shutdown.
+- Allow the Terminals service to use Linux `memfd_create`. The adapter supplies private validate and ensure requests on stdin from anonymous memory files. Inspect, stop and retire read from `/dev/null`. This lets a fast command return its result even if it exits before the event loop resumes.
 - Give the service a writable, protected Virtman storage root and a separate workspace parent. The proxy must be able to reach guest TCP port 8000 on the VM network. Run this on a private network where host-to-guest HTTP traffic is trusted. Template-specific network profiles, container security options, storage modes and container-entrypoint egress filtering are rejected.
 - Install prepared, cloud-init enabled qcow2 images under exact registry names. Inside each image, use the Rust `vmn-terminal` launcher, its two systemd units, and Open Terminal. Match the numeric UID/GID of the guest’s unprivileged `user` account to the Terminals service account. A guest writes to its own mode-0700 workspace through virtiofs. The Virtman README documents the guest build.
 - Grant libvirt/QEMU search access on the storage parents and access to private VM media. The service must be able to read the inventory and backing chains of other retained VMs, including running guests. On a dedicated test host, using the same dedicated UID/GID for the QEMU file-access account and Terminals satisfies DAC. Configure permissions and mandatory-access-control rules for the production host. Keep seed media private.
@@ -47,7 +48,28 @@ Set the usual `MACHINES_API_KEY` for clients. Give each separate Terminals insta
 
 `MACHINES_VIRTMAN_COMMAND_TIMEOUT_SECONDS` defaults to 120. The provisioning deadline includes DHCP, Open Terminal startup, and an authenticated HTTP probe from the proxy. The probe requires an anonymous rejection and an authenticated response identifying the correct home. `MACHINES_VIRTMAN_FORCE=true` explicitly selects immediate power-off for stop and retire. Graceful shutdown is the default.
 
-## Recovery and verification
+## Replacement and recovery
+
+Template creation, edits and provisioning enforce approved image names, integer resource units, explicit server caps and a 65,536-byte limit on the final UTF-8 request. Environment keys must match `[A-Za-z_][A-Za-z_0-9]*`. Use string values without NUL. The server supplies the guest API key. Image availability, format, size, ownership and network readiness are checked on the KVM host at use time.
+
+A template edit takes effect on the next start or explicit restart. An unchanged restart validates the current generation before stopping it. A replacement validates the exact candidate against the recorded incumbent. Validation is a point-in-time check. Loss of a dependency after retirement can still prevent startup. Inspect the lifecycle row's `virtman.replacement` object before changing the template again.
+
+| Recorded phase | Recovery |
+| --- | --- |
+| No replacement record after a rejected preflight | The previous guest is intact. Correct the template or restore its previous values to resume a stopped guest. |
+| `validated` | The incumbent may still be running. Retry the same start with the same template. Terminals checks identities and dependencies again. |
+| `retiring` | Keep the saved candidate configuration. Resolve storage references or inventory failures, then retry. The old root disk may already be gone. |
+| `ensuring` | The candidate is now the recorded generation. Retry start to finish provisioning or authenticate and adopt it. Successful readiness clears the record. |
+
+These records contain identifiers and configuration digests. Keep the corresponding template, installation key and Virtman data together. Do not remove the row, change the owner or reset the workspace as a way to retry.
+
+Managed errors carry `code`, `detail` and `request_id`. Check the template and image for HTTP 422, ownership or storage dependencies for 409, the CLI protocol for 502, provider availability for 503 and the recorded guest state for 504. A failed inspection marks that inventory entry `unknown`. Resolve it before attempting destructive actions.
+
+**Command execution requires a different recovery decision.** If a proxy response reports `execution_outcome_unknown` or a response stream breaks, check the effects of the original operation before resubmitting. A guest may already have executed the command. Terminals permits a retry after possible submission only for selected read-only endpoints. Virtman guest connections bypass proxy environment variables for HTTP, OpenAPI and WebSockets.
+
+Idle expiry runs from authenticated readiness or the last user activity, whichever was later. Maximum lifetime runs from the current boot or the first observed start if the provider lacks a timestamp. Both timers stop the guest. Workspace retention independently deletes the environment after inactivity, measured from the last activity or initial creation. A zero value disables the corresponding timer. Administrative inspection and worker adoption do not renew activity.
+
+## Verification
 
 A timeout can follow a successful VM creation or shutdown. Retry the same Terminals environment. To diagnose it manually, use the installation owner, the template/context instance ID and its saved UUID with `vmn managed inspect`. For a storage dependency or incomplete inventory, keep the row and ledger, restore access or resolve the dependency, then repeat the action. If a workspace exists before its ownership is recorded, inspect it on the host before moving it aside or restoring its matching database record.
 
@@ -60,10 +82,12 @@ export VMN_LIVE_URL=http://127.0.0.1:3000
 export VMN_LIVE_DB=/srv/terminals/test.sqlite3
 export VMN_LIVE_IMAGE=open-terminal-v1
 export VMN_LIVE_REPLACEMENT=open-terminal-v2
+# Optional. Allow this name in Terminals and leave it absent from the registry.
+export VMN_LIVE_INVALID_IMAGE=open-terminal-missing
 python -m unittest discover -s tests -p test_virtman_live.py -v
 ```
 
-The test creates a uniquely named template and two user contexts. It writes files through the HTTP proxy, checks them on the host, exchanges authenticated WebSocket messages, verifies graceful stop and resume, replaces one generation, checks rejection of the previous and other guest’s credentials, and deletes one environment while checking that the other is still running. It deletes its test template on exit.
+The test creates a uniquely named template and two user contexts. It writes files through the HTTP proxy, checks them on the host, fetches OpenAPI, exchanges authenticated WebSocket messages and verifies graceful stop and resume. When the invalid image is configured, it checks that replacement fails safely with a running and a stopped incumbent. It replaces one generation, checks rejection of the previous and other guest’s credentials, and deletes one environment while checking that the other is still running. It deletes its test template on exit.
 
 ### Test from Open WebUI
 
