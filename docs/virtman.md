@@ -171,6 +171,8 @@ python -m unittest discover -s tests -p test_virtman_live.py -v
 
 The test creates a uniquely named template and two user contexts. It writes files through the HTTP proxy, checks them on the host, fetches OpenAPI, exchanges authenticated WebSocket messages and verifies graceful stop and resume. When the invalid image is configured, it checks that replacement fails safely with a running and a stopped incumbent. It replaces one generation, checks rejection of the previous and other guest’s credentials, and deletes one environment while checking that the other is still running. It deletes its test template on exit.
 
+To exercise deadline recovery on a slow test host, give the isolated server a lifecycle timeout long enough for shutdown and replacement validation but shorter than a full boot. Leave the proxy and provisioning budgets long enough for the initial concurrent boots. On a start or restart deadline, the test observes readiness for up to 240 additional seconds. It requires a different, authenticated boot before issuing Start to finish adoption, and verifies that adoption keeps that boot. It never submits a second Restart.
+
 ### Test from Open WebUI
 
 1. In Open WebUI 0.14.0, open **Admin Settings → Integrations → Machines**. Add the Terminals server URL as reachable from the WebUI backend and select **Bearer** authentication with the server's `MACHINES_API_KEY`. Verify and save the connection. The orchestrator reports its backend as `virtman`. [Open WebUI connection guide](https://docs.openwebui.com/features/open-terminal/setup/connecting/)

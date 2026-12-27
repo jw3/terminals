@@ -53,6 +53,38 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
                 "storage": os.environ.get("VMN_LIVE_ROOT_GIB", "9") + "Gi",
             }})).raise_for_status()
             try:
+                async def start_or_observe(action):
+                    # A nested KVM boot can exceed WebUI's lifecycle limit.
+                    # Only an authenticated, different boot can resolve a lost
+                    # restart response. Never issue a second restart.
+                    async def readiness():
+                        reply = await client.get("/_virtman/readiness", headers=headers("alice"))
+                        if reply.status_code == 504 and reply.json().get("code") == "deadline_exceeded":
+                            return None
+                        return reply.raise_for_status().json()
+
+                    prior = await readiness()
+                    self.assertIsNotNone(prior)
+                    self.assertEqual(prior["status"], "ready" if action == "restart" else "stopped")
+                    if action == "restart":
+                        self.assertTrue(prior["boot"])
+                    result = await client.post(api + "/" + action, headers=admin, json={"user_id": "alice"})
+                    if result.status_code != 504:
+                        result.raise_for_status()
+                        return
+                    self.assertEqual(result.json()["code"], "deadline_exceeded")
+                    self.assertIn("readiness", result.json()["detail"])
+                    async with asyncio.timeout(240):
+                        while True:
+                            now = await readiness()
+                            if now and now["status"] == "ready" and now["boot"] and now["boot"] != prior["boot"]:
+                                break
+                            await asyncio.sleep(2)
+                    # Readiness never clears a pending transition. Adopt the
+                    # observed generation and verify its identity stayed fixed.
+                    (await client.post(api + "/start", headers=admin, json={"user_id": "alice"})).raise_for_status()
+                    self.assertEqual(await readiness(), now)
+
                 async def write(user):
                     result = await client.post("/files/write", headers=headers(user),
                                                json={"path": "/home/user/marker", "content": user})
@@ -103,11 +135,11 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
                 )
                 self.assertNotEqual(capture.returncode, 0)
                 self.assertIn(b"managed", capture.stderr)
-                (await client.post(api+"/start", headers=admin, json={"user_id": "alice"})).raise_for_status()
+                await start_or_observe("start")
                 self.assertEqual(generation("alice")["uuid"], a["uuid"])
                 self.assertNotEqual(inspect("alice", a)["boot_id"], initial_boot)
                 (await client.patch(api, headers=admin, json={"image": images[1]})).raise_for_status()
-                (await client.post(api+"/restart", headers=admin, json={"user_id": "alice"})).raise_for_status()
+                await start_or_observe("restart")
                 new = generation("alice")
                 self.assertNotEqual(new["uuid"], a["uuid"])
                 self.assertTrue(new["api_key"] != a["api_key"])
