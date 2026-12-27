@@ -20,13 +20,15 @@ class QuotaTests(VirtmanFixture):
         await super().asyncSetUp()
         self.key = self.backend._key("t", "user:a")
         self.worker = await self.new_worker()
+        settings.max_cpu = "3"
         for name in ("max_environments", "max_environments_per_user", "max_vcpus",
                      "max_memory_mib", "max_root_disk_gib", "workspace_limit_mib"):
             self.enterContext(patch.object(settings, "virtman_" + name, 0))
         async with self.sessions() as session:
-            session.add(Template(id="second", data={"scope": "user"}))
-            session.add(Template(id="chat", data={"scope": "chat"}))
+            session.add(Template(id="second", data={"scope": "user", "cpu_limit": "1"}))
+            session.add(Template(id="chat", data={"scope": "chat", "cpu_limit": "1"}))
             await session.commit()
+        await self.edit()
 
     def commands(self):
         return [json.loads(line)[3] for line in (self.dir / "argv").read_text().splitlines()]
@@ -38,7 +40,7 @@ class QuotaTests(VirtmanFixture):
     async def edit(self, template="t", **fields):
         async with self.sessions() as session:
             row = await session.get(Template, template)
-            row.data = {"scope": "user", **fields}
+            row.data = {"scope": "user", "cpu_limit": "1", **fields}
             await session.commit()
 
     async def legacy(self):

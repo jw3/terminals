@@ -63,6 +63,8 @@ class TemplateResponse(BaseModel):
 
 
 class TemplateCreate(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     id: str
     data: TemplateData = TemplateData()
 
@@ -88,7 +90,7 @@ class TemplateLifecycleData(BaseModel):
 # ---------------------------------------------------------------------------
 
 
-def _clamp_template(data: dict) -> dict:
+async def _clamp_template(data: dict, request: Request) -> dict:
     """Clamp template values against env var hard caps."""
     removed = {"per_chat", "per_automation", "max_instances"}.intersection(data)
     if removed:
@@ -97,7 +99,8 @@ def _clamp_template(data: dict) -> dict:
     if settings.backend == "virtman":
         from machines.backends.virtman import configuration
         from machines.utils.template_specs import merge_template_defaults
-        configuration(merge_template_defaults(result))
+        cfg = configuration(merge_template_defaults(result))
+        await request.app.state.backend.verify_image(cfg)
         return result
     try:
         resolve_network_profile(result, settings.backend)
@@ -191,8 +194,10 @@ async def list_templates():
 
 
 @router.post("", status_code=201)
-async def create_template(body: TemplateCreate):
-    data = _clamp_template(body.data.model_dump(exclude_none=True))
+async def create_template(body: TemplateCreate, request: Request):
+    if settings.backend == "virtman" and body.model_extra:
+        raise ManagedError("invalid_request", "Only id and data are supported for Virtman templates")
+    data = await _clamp_template(body.data.model_dump(exclude_none=True), request)
     async with instance_lock("template:" + body.id), async_session() as session:
         row = Template(id=body.id, data=data)
         session.add(row)
@@ -217,13 +222,13 @@ async def list_instances(template_id: str, request: Request):
 
 
 @router.patch("/{template_id}")
-async def update_template(template_id: str, body: TemplateData):
+async def update_template(template_id: str, body: TemplateData, request: Request):
     async with instance_lock("template:" + template_id), async_session() as session:
         row = await session.get(Template, template_id)
         if row is None:
             raise HTTPException(404, "Template not found")
         old = row.data or {}
-        data = _clamp_template({**old, **body.model_dump(exclude_unset=True)})
+        data = await _clamp_template({**old, **body.model_dump(exclude_unset=True)}, request)
         protected = ("scope", "storage_mode")
         if any(old.get(k) != data.get(k) for k in protected):
             exists = await session.scalar(select(TemplateLifecycleState.id).where(

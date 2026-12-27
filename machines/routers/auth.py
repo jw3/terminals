@@ -26,7 +26,9 @@ async def verify_admin_api_key(
             raise HTTPException(status_code=401, detail="Invalid admin API key")
         return None
 
-    # Open access remains available for local administration without a key.
+    if settings.backend == "virtman":
+        raise HTTPException(503, "MACHINES_API_KEY is required for managed machines")
+    # Other backends support local administration without a key.
     return None
 
 

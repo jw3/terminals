@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import os
 import tempfile
@@ -22,10 +23,23 @@ CLI = """#!/usr/bin/env python3
 import hashlib, json, os, pathlib, sys
 root = pathlib.Path(__file__).parent
 args = sys.argv[1:]
-assert args[:1] == ['--config'] and args[2] == 'managed'
+assert args[:1] == ['--config']
 if hashlib.sha256(pathlib.Path(args[1]).read_bytes()).hexdigest() != os.environ['VMN_MANAGED_CONFIG_SHA256']:
     print(json.dumps(dict(version=1,error=dict(code='invalid_request'))))
     sys.exit(1)
+if args[2:4] == ['profile', 'image-id']:
+    assert args[5] == '--disk-size' and args[6].endswith('G') and args[7:] == ['--approved', '--json']
+    assert not sys.stdin.buffer.read()
+    image = args[4]
+    with (root/'profile.argv').open('a') as log:
+        log.write(json.dumps(args)+'\\n')
+    if int(args[6][:-1]) < 6 or (root/'replaced-image').exists():
+        print('private', file=sys.stderr)
+        sys.exit(1)
+    pin = '0' * 64 if (root/'wrong-image-id').exists() else hashlib.sha256(image.encode()).hexdigest()
+    print(json.dumps(dict(version=1, image=image, image_id=pin, approved=True)))
+    sys.exit(0)
+assert args[2] == 'managed'
 verb = args[3]
 if verb in ('ensure', 'validate'):
     payload = sys.stdin.buffer.read()
@@ -103,9 +117,15 @@ class VirtmanFixture(unittest.IsolatedAsyncioTestCase):
         binary.write_text(CLI)
         binary.chmod(0o700)
         self.profile = self.dir / "service.toml"
-        self.profile.write_text(f'connection = "system"\nroot_data_dir = "{self.dir}"\nmanaged_workspace_root = "{ws}"\n')
+        images = ("base", "base2", "base3")
+        self.approvals = "[managed_images]\n" + "".join(
+            f'{image} = "{hashlib.sha256(image.encode()).hexdigest()}"\n' for image in images
+        )
+        self.profile.write_text(f'connection = "system"\nroot_data_dir = "{self.dir}"\nmanaged_workspace_root = "{ws}"\n'
+                                + self.approvals)
         config = {"virtman_config": str(self.profile), "backend": "virtman", "virtman_workspace_root": str(ws), "virtman_key_file": str(key),
-                  "virtman_owner": "fixture", "virtman_binary": str(binary), "image": "base", "allowed_images": "base*"}
+                  "virtman_owner": "fixture", "virtman_binary": str(binary), "image": "base",
+                  "allowed_images": ",".join(images), "max_cpu": "1", "max_memory": "2048Mi", "max_storage": "12Gi"}
         for name, value in config.items():
             self.enterContext(patch.object(settings, name, value))
         engine = create_async_engine(f"sqlite+aiosqlite:///{self.dir}/state.sqlite3")
@@ -140,7 +160,8 @@ class VirtmanTests(VirtmanFixture):
         data = self.dir / "data"
         storage = data / "virtman"
         storage.mkdir(parents=True)
-        self.profile.write_text(f'connection = "session"\nmanaged_workspace_root = "{self.dir / "homes"}"\n')
+        self.profile.write_text(f'connection = "session"\nmanaged_workspace_root = "{self.dir / "homes"}"\n'
+                                + self.approvals)
         with patch.dict(os.environ, {"XDG_DATA_HOME": str(data)}):
             backend = await self.new_worker()
             self.assertEqual(backend.uri, "qemu:///session")

@@ -99,7 +99,10 @@ class Backend(ABC):
                 from fastapi import HTTPException
                 raise HTTPException(409, "Template scope changed; reopen the machine")
             await ensure_terminal_state(template_id, context_id)
-            info = await self._ensure_terminal(template_id, context_id, spec)
+            # Only normal guest traffic may reuse an already running VM without
+            # performing another full image check. Explicit Start always verifies it.
+            options = {"proxy": True} if settings.backend == "virtman" and record_activity else {}
+            info = await self._ensure_terminal(template_id, context_id, spec, **options)
             if info:
                 info.update(template_id=template_id, context_id=context_id)
                 if record_activity:

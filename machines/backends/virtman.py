@@ -1,6 +1,5 @@
 """Terminals adapter for the version 1 local vmn managed protocol."""
 import asyncio
-import fnmatch
 import hashlib
 import hmac
 import ipaddress
@@ -34,6 +33,7 @@ from machines.utils.template_lifecycle import observe_terminal_boot
 
 REQUEST_LIMIT = 65_536
 _HOME_COMMIT_GRACE_SECONDS = 1.0
+_IMAGE_NAME = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}")
 
 
 def _payload(cfg, key, uid, root, credential):
@@ -63,10 +63,8 @@ def configuration(spec):
     if set(spec) - allowed or {"OPEN_TERMINAL_ALLOWED_DOMAINS", "OPEN_TERMINAL_API_KEY"}.intersection(env):
         raise ManagedError("invalid_request", "Template requests options unsupported by the local Virtman backend")
     image = spec.get("image", settings.image)
-    patterns = [p.strip() for p in settings.allowed_images.split(",") if p.strip()]
-    if not isinstance(image, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", image) or not any(
-        fnmatch.fnmatchcase(image, pattern) for pattern in patterns
-    ):
+    names = [name.strip() for name in settings.allowed_images.split(",")]
+    if not all(_IMAGE_NAME.fullmatch(name) for name in names) or image not in names:
         raise ManagedError("invalid_request", "Select an approved Virtman registry image")
 
     def units(field, default, parse, divisor, cap):
@@ -81,8 +79,9 @@ def configuration(spec):
         try:
             size = exact(spec.get(field, default))
             count, remainder = divmod(size, divisor)
+            ceiling, fraction = divmod(exact(cap), divisor)
             maximum = 2**32 - 1 if field == "cpu_limit" else (2**64 - 1) // divisor
-            if not 1 <= count <= maximum or remainder or (cap and size > exact(cap)):
+            if not 1 <= count <= ceiling <= maximum or remainder or fraction:
                 raise ValueError()
             return count
         except (ValueError, TypeError, OverflowError):
@@ -138,6 +137,13 @@ class VirtmanBackend(Backend):
         self.uri = connection if connection.startswith("qemu:") else f"qemu:///{connection}"
         if profile.get("managed_workspace_root") != str(self.root):
             raise ValueError("Terminals and Virtman must select the same workspace parent")
+        self.managed_images = profile.get("managed_images")
+        # An explicit empty table revokes every image without blocking stop or removal.
+        if not isinstance(self.managed_images, dict) or any(
+            not _IMAGE_NAME.fullmatch(image) or not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{64}", pin)
+            for image, pin in self.managed_images.items()
+        ):
+            raise ValueError("Configure [managed_images] with exact Virtman names and image IDs")
         if "root_data_dir" in profile:
             self.storage = Path(profile["root_data_dir"])
         elif self.uri == "qemu:///session":
@@ -228,9 +234,52 @@ class VirtmanBackend(Backend):
             row.data = {**(row.data or {}), "virtman": state}
             await session.commit()
 
+    async def _invoke(self, args, request=None):
+        try:
+            with _managed_stdin(request) as stdin:
+                proc = await asyncio.create_subprocess_exec(
+                    settings.virtman_binary, "--config", str(self.config_path), *args,
+                    stdin=stdin, stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL,
+                    env={**os.environ, "VMN_MANAGED_CONFIG_SHA256": self.config_digest},
+                )
+        except OSError:
+            raise ManagedError("connection_failed", "Could not launch vmn") from None
+        try:
+            async with asyncio.timeout(settings.virtman_command_timeout_seconds + 2):
+                raw, _ = await proc.communicate()
+        except TimeoutError:
+            raise ManagedError("deadline_exceeded", "Virtman command timed out") from None
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.kill()
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
+        return proc.returncode, raw
+
+    async def verify_image(self, cfg):
+        """Check the approved file and requested root capacity without using a workspace."""
+        image = cfg["image"]
+        pin = self.managed_images.get(image)
+        if not pin:
+            raise ManagedError("invalid_request", "Select an approved Virtman registry image")
+        status, raw = await self._invoke(["profile", "image-id", image, "--disk-size",
+                                          f"{cfg['root_disk_gib']}G", "--approved", "--json"])
+        if status:
+            raise ManagedError("invalid_request", "Check the approved Virtman image and root disk capacity")
+        try:
+            result = json.loads(raw)
+            if (type(result["version"]) is not int or result["version"] != 1 or "error" in result
+                    or result["image"] != image or result["approved"] is not True or result["image_id"] != pin):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            raise ManagedError("invalid_response") from None
+
     async def _call(self, verb, key, gen, request=None, *, incumbent=None, validation_id=None):
         timeout = settings.virtman_command_timeout_seconds
-        args = [settings.virtman_binary, "--config", str(self.config_path), "managed", verb]
+        args = ["managed", verb]
         if verb in {"ensure", "validate"}:
             args += ["--stdin", "--timeout", str(timeout)]
             if verb == "validate" and incumbent is not None:
@@ -245,32 +294,12 @@ class VirtmanBackend(Backend):
                     args += ["--replacement-stdin", "--validation-id", validation_id]
                 elif settings.virtman_force:
                     args += ["--force"]
-        try:
-            with _managed_stdin(request) as stdin:
-                proc = await asyncio.create_subprocess_exec(
-                    *args, stdin=stdin, stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL,
-                    env={**os.environ, "VMN_MANAGED_CONFIG_SHA256": self.config_digest},
-                )
-        except OSError:
-            raise ManagedError("connection_failed", "Could not launch vmn") from None
-        try:
-            async with asyncio.timeout(timeout + 2):
-                raw, _ = await proc.communicate()
-        except TimeoutError:
-            raise ManagedError("deadline_exceeded", "Virtman command timed out") from None
-        finally:
-            if proc.returncode is None:
-                try:
-                    proc.kill()
-                except ProcessLookupError:
-                    pass
-                await proc.wait()
+        status, raw = await self._invoke(args, request)
         try:
             obs = json.loads(raw)
             if not isinstance(obs, dict) or type(obs.get("version")) is not int or obs["version"] != 1:
                 raise ValueError()
-            if proc.returncode:
+            if status:
                 raise ManagedError(obs["error"]["code"])
             if "error" in obs:
                 raise ValueError
@@ -475,31 +504,39 @@ class VirtmanBackend(Backend):
             await self._save(key, state)
         return candidate, payload
 
-    async def _ensure_terminal(self, template_id, context_id=DEFAULT_CONTEXT_ID, spec=None, *, restart=False):
+    async def _ensure_terminal(self, template_id, context_id=DEFAULT_CONTEXT_ID, spec=None, *, restart=False, proxy=False):
         key = self._key(template_id, context_id)
         cfg = configuration(spec or {})
+        if cfg["image"] not in self.managed_images:
+            raise ManagedError("invalid_request", "Select an approved Virtman registry image")
         try:
             async with asyncio.timeout(settings.provision_timeout_seconds):
-                return await self._ensure_locked(key, template_id, context_id, spec, cfg, restart)
+                return await self._ensure_locked(key, template_id, context_id, spec, cfg, restart, proxy)
         except TimeoutError:
             raise ManagedError("deadline_exceeded", "Guest readiness deadline exceeded; retry this environment") from None
         except OSError:
             raise ManagedError("storage_failed") from None
 
-    async def _ensure_locked(self, key, template_id, context_id, spec, cfg, restart):
+    async def _ensure_locked(self, key, template_id, context_id, spec, cfg, restart, proxy):
         digest = hashlib.sha256(json.dumps(cfg, sort_keys=True).encode()).hexdigest()
         state = await self._record(key, check_home=True)
-        if state and state.get("resetting"):
-            await self.reset(template_id, context_id, spec)
-            state = None
         gen = state and state["generation"]
         obs = await self._call("inspect", key, gen) if gen else None
+        running = bool(obs and obs["state"] == "running")
+        # A reset can remove an existing VM and home. Validate the intended
+        # launch first, including when resuming a partially completed operation.
+        if (not proxy or not running or restart or state.get("resetting")
+                or state.get("replacement") or gen.get("retiring")):
+            await self.verify_image(cfg)
+        if state and state.get("resetting"):
+            await self.reset(template_id, context_id, spec)
+            state = gen = obs = None
+            running = False
         if gen and gen["config"] == digest and "resources" not in gen:
             # Backfill pre-quota rows only from an identical effective request.
             # Other workers fail closed on missing sizes until the commit.
             record_resources(gen, cfg)
             await self._save(key, state)
-        running = bool(obs and obs["state"] == "running")
         pending = state and state.get("replacement")
         if (pending and pending["phase"] in {"validated", "retiring"}
                 and gen["config"] == digest and pending["candidate"]["config"] != digest):
