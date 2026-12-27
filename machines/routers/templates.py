@@ -1,5 +1,7 @@
 """Template CRUD API."""
 
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Optional, Literal
 
@@ -7,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from machines.config import settings
-from machines.backends.base import ProvisioningError
+from machines.backends.base import ProvisioningError, provisioning_deadline
 from machines.backends.errors import ManagedError
 from machines.db.session import async_session
 from machines.routers.auth import verify_admin_api_key
@@ -278,10 +280,34 @@ async def get_instance(template_id: str, user_id: str, request: Request,
     return await describe_instance(request.app.state.backend, row)
 
 
+@asynccontextmanager
+async def _startup_deadline(action: Literal["start", "restart"]):
+    """Cover context lookup, lock waits and VM changes with one caller deadline."""
+    if settings.backend != "virtman":
+        yield
+        return
+    seconds = min(settings.virtman_lifecycle_timeout_seconds, settings.provision_timeout_seconds)
+    try:
+        async with provisioning_deadline(asyncio.get_running_loop().time() + seconds):
+            yield
+    except ManagedError as exc:
+        if exc.code != "deadline_exceeded":
+            raise
+        # WebUI forwards only detail. A VM can still boot after the caller times out.
+        if action == "restart":
+            detail = ("Restart timed out. Check this machine's readiness and confirm a new boot. "
+                      "Do not repeat the restart or reset the machine.")
+        else:
+            detail = ("Start timed out. This machine may still be starting. "
+                      "Check its readiness before retrying Start on the same machine.")
+        raise ManagedError("deadline_exceeded", detail) from None
+
+
 @router.post("/{template_id}/restart")
 async def restart_instance(template_id: str, body: InstanceContext, request: Request):
-    context, _ = await context_for(template_id, body)
-    await change_instance(request.app.state.backend, template_id, context, "restart")
+    async with _startup_deadline("restart"):
+        context, _ = await context_for(template_id, body)
+        await change_instance(request.app.state.backend, template_id, context, "restart")
     return {"ok": True}
 
 
@@ -295,13 +321,14 @@ async def stop_environment(template_id: str, body: InstanceContext, request: Req
 @router.post("/{template_id}/start")
 async def start_environment(template_id: str, body: InstanceContext, request: Request):
     """Start an environment, creating it on first use like any other request would."""
-    context, _ = await context_for(template_id, body)
-    try:
-        await request.app.state.backend.ensure_terminal(template_id=template_id, context_id=context)
-    except ManagedError:
-        raise
-    except ProvisioningError as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    async with _startup_deadline("start"):
+        context, _ = await context_for(template_id, body)
+        try:
+            await request.app.state.backend.ensure_terminal(template_id=template_id, context_id=context)
+        except ManagedError:
+            raise
+        except ProvisioningError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     return {"ok": True}
 
 

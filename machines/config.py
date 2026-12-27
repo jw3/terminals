@@ -53,6 +53,9 @@ class Settings(BaseSettings):
     virtman_key_file: str = ""
     virtman_workspace_root: str = ""
     virtman_command_timeout_seconds: int = Field(default=120, gt=0)
+    # Leave time to reply before WebUI's 180s lifecycle and 300s proxy deadlines.
+    virtman_lifecycle_timeout_seconds: float = Field(default=170, gt=0, allow_inf_nan=False)
+    virtman_proxy_timeout_seconds: float = Field(default=285, gt=0, allow_inf_nan=False)
     virtman_force: bool = False
     # Installation reservations include stopped and pending environments.
     virtman_max_environments: int = Field(default=0, ge=0)
