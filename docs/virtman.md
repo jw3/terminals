@@ -5,7 +5,7 @@ Run Terminals as a dedicated Linux service account on the KVM host. Each templat
 ## Host and guest
 
 - Install a Virtman build with `vmn managed`, local libvirt/QEMU, virtiofsd, qemu-img and genisoimage, mkisofs or xorrisofs. Use the service account’s libvirt access and Virtman configuration for every worker. Local QEMU system or session connections require an active network named `default` with a dynamic IPv4 DHCP address range.
-- Use Virtman 0.4.0 or a compatible build. Check `vmn managed validate --help` for `--incumbent-uuid` and `vmn managed retire --help` for both `--replacement-stdin` and `--validation-id`. From the paired Virtman checkout run `cargo build --locked --release --bin vmn --bin vmn-terminal` and select the binaries under `target/release/`. The server rejects a missing or malformed validation ID before stopping a running guest.
+- Use Virtman 0.4.2 or a compatible build. Check `vmn profile image-id --help` for `--approved`, `vmn managed validate --help` for `--incumbent-uuid` and `vmn managed retire --help` for both `--replacement-stdin` and `--validation-id`. From the paired Virtman checkout run `cargo build --locked --release --bin vmn --bin vmn-terminal` and select the binaries under `target/release/`. The server rejects a missing or malformed validation ID before stopping a running guest.
 - Allow the Terminals service to use Linux `memfd_create`. The adapter supplies the same private request bytes to validate, guarded retire and ensure on stdin from anonymous memory files. Inspect, stop and ordinary retire read from `/dev/null`. This lets a fast command return its result even if it exits before the event loop resumes.
 - Give the service a writable, protected Virtman storage root and a separate workspace parent. The proxy must be able to reach guest TCP port 8000 on the VM network. Run this on a private network where host-to-guest HTTP traffic is trusted. Template-specific network profiles, container security options, storage modes and container-entrypoint egress filtering are rejected.
 - Install prepared, cloud-init enabled qcow2 images under exact registry names. Inside each image, use the Rust `vmn-terminal` launcher, its two systemd units, and Open Terminal. Match the numeric UID/GID of the guest’s unprivileged `user` account to the Terminals service account. A guest writes to its own mode-0700 workspace through virtiofs. The Virtman README documents the guest build.
@@ -24,7 +24,19 @@ managed_workspace_root = "/srv/terminals/homes"
 
 [provisioning]
 profile = []
+
+[managed_images]
+"open-terminal-v1" = "<reviewed image ID on this host>"
+"open-terminal-v2" = "<reviewed image ID on this host>"
 ```
+
+First create the config with an empty `[managed_images]` table. As the service account, use this command for each tested, versioned registry image. Check the returned `virtual_size_bytes`. Put the corresponding 64-character `image_id` in the table, replacing the placeholders above. Run the command again with `--approved` to verify each entry.
+
+```sh
+vmn --config /etc/terminals/virtman.toml profile image-id open-terminal-v1 --disk-size 12G --json
+```
+
+The ID covers file identity and contents. A copy, a restored file or a move to a different filesystem can require fresh approval even for identical bytes. Never update a pin automatically in response to a failed check. Keep the config administrator-controlled and published bases immutable. Preserve existing backing files for as long as any VM uses them.
 
 Create the two directories as the service administrator and initialize the key once under the service account in a private directory. For example, `(umask 077; set -C; openssl rand 32 > /srv/terminals/install.key)` creates a key and refuses to overwrite an existing file.
 
@@ -39,6 +51,9 @@ MACHINES_VIRTMAN_WORKSPACE_ROOT=/srv/terminals/homes
 MACHINES_VIRTMAN_KEY_FILE=/srv/terminals/install.key
 MACHINES_IMAGE=open-terminal-v1
 MACHINES_ALLOWED_IMAGES=open-terminal-v1,open-terminal-v2
+MACHINES_MAX_CPU=4
+MACHINES_MAX_MEMORY=8192Mi
+MACHINES_MAX_STORAGE=24Gi
 MACHINES_PROVISION_TIMEOUT_SECONDS=300
 MACHINES_VIRTMAN_LIFECYCLE_TIMEOUT_SECONDS=170
 MACHINES_VIRTMAN_PROXY_TIMEOUT_SECONDS=285
@@ -46,7 +61,21 @@ MACHINES_VIRTMAN_PROXY_TIMEOUT_SECONDS=285
 
 Terminals passes this absolute config path to every managed command. Each worker pins the file contents at startup. Restart workers after editing the file. Existing generations stay bound to their recorded libvirt connection and workspace. To upgrade an existing installation, configure its original connection, storage root, workspace, owner, database and install key before restarting. Replace `MACHINES_VIRTMAN_CONNECT` with `MACHINES_VIRTMAN_CONFIG`. Use the same profile for manual operations, for example `vmn --config /etc/terminals/virtman.toml images`.
 
-Set the usual `MACHINES_API_KEY` for clients. Give each separate Terminals installation its own `MACHINES_VIRTMAN_OWNER` and install key. The allowlist applies again at provisioning time, including older templates. The defaults are one vCPU, 2048 MiB of RAM, and a 12 GiB virtual root disk. The existing resource caps apply. Template resource values must resolve to whole CPUs, MiB and GiB respectively. Disk size controls the VM root. The host filesystem controls workspace capacity.
+Set a private `MACHINES_API_KEY` shared only with the trusted WebUI server. Virtman requires this key for administration. Give each installation its own `MACHINES_VIRTMAN_OWNER` and install key. Configure all three positive per-VM limits above. They also supply defaults for omitted template fields. Use whole vCPUs, MiB of RAM and GiB of virtual root disk. Home quotas are separate.
+
+## Publish and share profiles
+
+The standalone `open-webui` role publishes selected Virtman profiles as ordinary WebUI machines. Configure `approved_images` with the host IDs, define `profiles`, select `published_profiles` and grant readers through `profile_read_access`. A profile is published as a copy of its resolved settings. Editing a TOML profile alone leaves existing templates unchanged. Run the role again to reconcile selected templates. Build images and run provisioning playbooks separately. The machine API rejects playbooks, inventory and controller settings.
+
+For manual setup choose **Separate instances → User** and share the template with readers who can access the connection. Each user's home belongs to that template and user. Keep template editing and connection write permissions with trusted administrators. For example, a Terminals template can carry these settings.
+
+```json
+{"name":"Development","scope":"user","image":"open-terminal-v1","cpu_limit":"2","memory_limit":"4096Mi","storage":"12Gi"}
+```
+
+Only exact names in both `MACHINES_ALLOWED_IMAGES` and `[managed_images]` are eligible. Globs are rejected. WebUI and direct API writes check the actual image, requested capacity and resource limits before saving. Explicit Start, Restart and cold launches check again. Normal proxy traffic to a running VM skips repeated full-file hashing. A change to the effective image, resources or guest environment replaces that user's **root disk** at the next cold start or explicit Restart. Keep durable work in `/home/user`. Saving an edit leaves the running guest alone.
+
+**Upgrading existing installations.** Finish any pending replacements first. Audit old templates for omitted resources and set explicit values before introducing new ceilings. Different defaults can cause replacement at the next boot. Preserve the original installation identity and storage. Install compatible workers and CLI together, add the reviewed IDs, exact names, API key and ceilings, then restart all workers. An empty `[managed_images]` table denies new launches. Stop and ordinary removal remain available after revocation. Revoking approval does not power off a running guest.
 
 `MACHINES_VIRTMAN_COMMAND_TIMEOUT_SECONDS` defaults to 120. The provisioning deadline includes waiting for the template and instance locks, DHCP, Open Terminal startup, and an authenticated HTTP probe. Resolving the guest again during the same proxy request uses the remaining budget. The probe requires an anonymous rejection and an authenticated response identifying the correct home. Terminals rechecks the current observation before sending the credential and after successful authentication. Virtman OpenAPI discovery makes one attempt per request. After a rejection, a fresh request resolves the guest again.
 
@@ -95,7 +124,7 @@ Workspace enforcement requires a quota-enabled filesystem and the deployment's r
 
 ## Replacement and recovery
 
-Template creation, edits and provisioning enforce approved image names, integer resource units, explicit server caps and a 65,536-byte limit on the final UTF-8 request. Environment keys must match `[A-Za-z_][A-Za-z_0-9]*`. Use string values without NUL. The server supplies the guest API key. Image availability, format, size, ownership and network readiness are checked on the KVM host at use time.
+Template creation, edits and provisioning enforce approved builds, integer resource units, explicit server caps and a 65,536-byte limit on the final UTF-8 request. Environment keys must match `[A-Za-z_][A-Za-z_0-9]*`. Use string values without NUL. The server supplies the guest API key. Virtman also checks ownership and network readiness at launch.
 
 A template edit takes effect on the next start or explicit restart. An unchanged restart validates the current generation before stopping it. For a replacement, Terminals saves Virtman's opaque `validation_id` alongside the candidate UUID and configuration digest before shutdown. Virtman checks the candidate again under the storage lock before removing the old root. If the image or workspace changed, the replacement stops with an error. Restore the validated resource and retry the same operation. A successful guarded retirement must echo the saved ID before Terminals can advance to ensure. Loss of a dependency after retirement can still prevent startup.
 
@@ -164,12 +193,12 @@ export VMN_LIVE_IMAGE=open-terminal-v1
 export VMN_LIVE_REPLACEMENT=open-terminal-v2
 # Optional. Choose a size that fits both images. Defaults to 9 GiB.
 export VMN_LIVE_ROOT_GIB=12
-# Optional. Allow this name in Terminals and leave it absent from the registry.
+# Optional. Select an unapproved name. By default a random name is used.
 export VMN_LIVE_INVALID_IMAGE=open-terminal-missing
 python -m unittest discover -s tests -p test_virtman_live.py -v
 ```
 
-The test creates a uniquely named template and two user contexts. It writes files through the HTTP proxy, checks them on the host, fetches OpenAPI, exchanges authenticated WebSocket messages and verifies graceful stop and resume. When the invalid image is configured, it checks that replacement fails safely with a running and a stopped incumbent. It replaces one generation, checks rejection of the previous and other guest’s credentials, and deletes one environment while checking that the other is still running. It deletes its test template on exit.
+The test creates a uniquely named template and two user contexts. It writes files through the HTTP proxy, checks them on the host, fetches OpenAPI, exchanges authenticated WebSocket messages and verifies graceful stop and resume. It checks that unapproved image and playbook edits fail with a running and a stopped incumbent. It replaces one generation, checks rejection of the previous and other guest’s credentials, and deletes one environment while checking that the other is still running. It deletes its test template on exit.
 
 To exercise deadline recovery on a slow test host, give the isolated server a lifecycle timeout long enough for shutdown and replacement validation but shorter than a full boot. Leave the proxy and provisioning budgets long enough for the initial concurrent boots. On a start or restart deadline, the test observes readiness for up to 240 additional seconds. It requires a different, authenticated boot before issuing Start to finish adoption, and verifies that adoption keeps that boot. It never submits a second Restart.
 

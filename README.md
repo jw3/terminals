@@ -186,6 +186,8 @@ curl -fsS http://localhost:3000/execute \
 
 Service limits such as `MACHINES_MAX_CPU`, `MACHINES_MAX_MEMORY`, and `MACHINES_ALLOWED_IMAGES` constrain template settings.
 
+The [Virtman backend](docs/virtman.md#publish-and-share-profiles) requires Virtman 0.4.2, an API key, exact approved registry names, matching host-specific image IDs and positive CPU, memory and root disk limits. A shared template with user scope gives each user their own VM and persistent home. Build and vet images outside WebUI.
+
 ### Network profiles
 
 Define named profiles in the orchestrator's environment, then select one with
@@ -352,7 +354,7 @@ Every `MACHINES_*` setting also accepts its `TERMINALS_*` name. You can mix pref
 | `MACHINES_MAX_CPU` | | Hard cap on CPU per machine container/pod |
 | `MACHINES_MAX_MEMORY` | | Hard cap on memory per machine container/pod |
 | `MACHINES_MAX_STORAGE` | | Storage cap. Kubernetes enforces this with PVC sizes; Docker support depends on the storage driver and does not quota the bind-mounted `/home/user`. |
-| `MACHINES_ALLOWED_IMAGES` | | Comma-separated list of allowed image patterns |
+| `MACHINES_ALLOWED_IMAGES` | | Comma-separated list of allowed image patterns. Virtman accepts exact names only. |
 | `MACHINES_IDLE_TIMEOUT_MINUTES` | `0` | Minutes of inactivity before machines are torn down. `0` disables idle cleanup. |
 | `MACHINES_RETENTION_PERIOD_MINUTES` | `0` | Default retention period in minutes since last machine activity. `0` disables automatic deletion of workspaces. |
 | `MACHINES_MAX_LIFETIME_MINUTES` | `0` | Minutes after start before machines are torn down, even while in use. `0` disables the limit. |

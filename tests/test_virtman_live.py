@@ -104,26 +104,24 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
                     await ws.send(json.dumps({"type": "auth", "token": token}))
                     await ws.send(json.dumps({"type": "subscribe", "ports": True}))
                     self.assertEqual(json.loads(await asyncio.wait_for(ws.recv(), 30))["type"], "ports:change")
-                async def reject_replacement(action, expected):
-                    missing = os.environ.get("VMN_LIVE_INVALID_IMAGE")
-                    if not missing:
-                        return
-                    (await client.patch(api, headers=admin, json={"image": missing})).raise_for_status()
-                    try:
-                        result = await client.post(api + "/" + action, headers=admin, json={"user_id": "alice"})
+                async def reject_replacement(expected):
+                    missing = os.environ.get("VMN_LIVE_INVALID_IMAGE") or f"unapproved-{uuid.uuid4().hex}"
+                    for data in ({"image": missing}, {"playbook": "/tmp/blocked.yml"}):
+                        result = await client.patch(api, headers=admin, json=data)
                         self.assertEqual(result.status_code, 422)
                         self.assertEqual(result.json()["code"], "invalid_request")
-                        self.assertEqual(generation("alice")["uuid"], a["uuid"])
-                        self.assertEqual(inspect("alice", a)["state"], expected)
-                        self.assertEqual((home / instance("alice") / "marker").read_text(), "alice")
-                    finally:
-                        (await client.patch(api, headers=admin, json={"image": images[0]})).raise_for_status()
+                    saved = (await client.get(api, headers=admin)).raise_for_status().json()["data"]
+                    self.assertEqual(saved["image"], images[0])
+                    self.assertNotIn("playbook", saved)
+                    self.assertEqual(generation("alice")["uuid"], a["uuid"])
+                    self.assertEqual(inspect("alice", a)["state"], expected)
+                    self.assertEqual((home / instance("alice") / "marker").read_text(), "alice")
 
                 invalid = await client.patch(api, headers=admin, json={"env": {"BAD-NAME": "x"}})
                 self.assertEqual(invalid.status_code, 422)
-                await reject_replacement("restart", "running")
+                await reject_replacement("running")
                 (await client.post(api+"/stop", headers=admin, json={"user_id": "alice"})).raise_for_status()
-                await reject_replacement("start", "shutoff")
+                await reject_replacement("shutoff")
                 stopped = inspect("alice", a)
                 self.assertEqual(stopped["state"], "shutoff")
                 self.assertIsNone(stopped["ipv4"])
