@@ -165,6 +165,63 @@ class VirtmanTests(VirtmanFixture):
         calls = [json.loads(line)[3] for line in (self.dir / "argv").read_text().splitlines()]
         self.assertEqual(calls.count("ensure"), 1)
 
+    async def test_cancel_during_initial_home_commit_preserves_identity_for_retry(self):
+        key = self.backend._key("t", "user:a")
+        entered, release = asyncio.Event(), asyncio.Event()
+        save = self.backend._save
+
+        async def delayed_save(key, state):
+            entered.set()
+            await release.wait()
+            await save(key, state)
+
+        with (
+            patch.object(settings, "virtman_max_environments", 1),
+            patch.object(self.backend, "_save", delayed_save),
+        ):
+            start = asyncio.create_task(self.backend.ensure_terminal("t", "user:a"))
+            await asyncio.wait_for(entered.wait(), 5)
+            start.cancel()
+            await asyncio.sleep(0)
+            release.set()
+            with self.assertRaises(asyncio.CancelledError):
+                await start
+            self.assertFalse((self.dir / "argv").exists())
+            other = await self.new_worker()
+            recorded = await other._record(key, check_home=True)
+            self.assertIsNotNone(recorded)
+            await other.ensure_terminal("t", "user:a")
+            self.assertEqual(await other._record(key, check_home=True), recorded)
+            self.assertTrue((self.dir / (recorded["generation"]["uuid"] + ".request")).exists())
+
+    async def test_cancel_during_stalled_home_commit_leaves_unrecorded_directory_alone(self):
+        key = self.backend._key("t", "user:a")
+        entered, finished = asyncio.Event(), asyncio.Event()
+
+        async def stalled_save(*args):
+            entered.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                finished.set()
+
+        with (
+            patch("machines.backends.virtman._HOME_COMMIT_GRACE_SECONDS", .05),
+            patch.object(self.backend, "_save", stalled_save),
+        ):
+            start = asyncio.create_task(self.backend.ensure_terminal("t", "user:a"))
+            await asyncio.wait_for(entered.wait(), 5)
+            start.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await asyncio.wait_for(start, 2)
+            self.assertTrue(finished.is_set())
+        other = await self.new_worker()
+        self.assertIsNone(await other._record(key))
+        with self.assertRaisesRegex(ProvisioningError, "Unrecorded workspace"):
+            await other.ensure_terminal("t", "user:a")
+        self.assertTrue((self.dir / "homes" / key).is_dir())
+        self.assertFalse((self.dir / "argv").exists())
+
     async def test_fast_exit_preserves_observations_and_early_rejection(self):
         # Force vmn to exit before the event loop can feed a subprocess pipe.
         spawn = asyncio.create_subprocess_exec

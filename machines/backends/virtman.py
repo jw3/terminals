@@ -33,6 +33,7 @@ from machines.utils.template_lifecycle import observe_terminal_boot
 
 
 REQUEST_LIMIT = 65_536
+_HOME_COMMIT_GRACE_SECONDS = 1.0
 
 
 def _payload(cfg, key, uid, root, credential):
@@ -294,6 +295,21 @@ class VirtmanBackend(Backend):
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ManagedError("invalid_response") from None
 
+    async def _save_new_home(self, key, state):
+        # mkdir already succeeded. Keep the instance and admission locks while
+        # recording its identity, even if the startup deadline just expired.
+        commit = asyncio.create_task(self._save(key, state))
+        try:
+            await asyncio.shield(commit)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.wait_for(commit, timeout=_HOME_COMMIT_GRACE_SECONDS)
+            except TimeoutError:
+                # The stalled task was cancelled and joined. An unrecorded
+                # directory still requires operator review on the next start.
+                pass
+            raise
+
     async def _home(self, key, state, *, generation=None):
         if generation:
             async with admission(async_session, key, generation):
@@ -306,9 +322,11 @@ class VirtmanBackend(Backend):
                         raise ManagedError("ownership_conflict", "Unrecorded workspace requires operator review") from None
                     st = os.stat(key, dir_fd=self.root_fd, follow_symlinks=False)
                     os.fsync(self.root_fd)
-                    state = {"scope": scope, "home": [st.st_dev, st.st_ino]}
-                state["generation"] = generation
-                await self._save(key, state)
+                    state = {"scope": scope, "home": [st.st_dev, st.st_ino], "generation": generation}
+                    await self._save_new_home(key, state)
+                else:
+                    state["generation"] = generation
+                    await self._save(key, state)
         self._check_home(key, state)
         await ensure_workspace_quota(key, state["home"])
         return state
