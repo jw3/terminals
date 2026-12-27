@@ -49,7 +49,8 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
             collection = "/api/v1/machines/templates"
             api = collection + "/" + template
             (await client.post(collection, headers=admin, json={"id": template, "data": {
-                "scope": "user", "image": images[0], "memory_limit": "1024Mi", "storage": "9Gi",
+                "scope": "user", "image": images[0], "memory_limit": "1024Mi",
+                "storage": os.environ.get("VMN_LIVE_ROOT_GIB", "9") + "Gi",
             }})).raise_for_status()
             try:
                 async def write(user):
@@ -61,6 +62,8 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
                 a, b = generation("alice"), generation("bob")
                 self.assertTrue(a["api_key"] != b["api_key"])
                 self.assertNotEqual(a["uuid"], b["uuid"])
+                initial_boot = inspect("alice", a)["boot_id"]
+                self.assertTrue(initial_boot)
                 spec = (await client.get("/openapi.json", headers=headers("alice"))).raise_for_status().json()
                 self.assertIn("get", spec["paths"].get("/files/list", {}))
                 self.assertNotIn("securitySchemes", spec.get("components", {}))
@@ -92,6 +95,7 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
                 stopped = inspect("alice", a)
                 self.assertEqual(stopped["state"], "shutoff")
                 self.assertIsNone(stopped["ipv4"])
+                self.assertIsNone(stopped["boot_id"])
                 capture = subprocess.run(
                     [os.environ.get("MACHINES_VIRTMAN_BINARY", "vmn"), "--config",
                      os.environ.get("MACHINES_VIRTMAN_CONFIG", "/etc/terminals/virtman.toml"), "baseline", a["uuid"],
@@ -101,6 +105,7 @@ class VirtmanLiveTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(b"managed", capture.stderr)
                 (await client.post(api+"/start", headers=admin, json={"user_id": "alice"})).raise_for_status()
                 self.assertEqual(generation("alice")["uuid"], a["uuid"])
+                self.assertNotEqual(inspect("alice", a)["boot_id"], initial_boot)
                 (await client.patch(api, headers=admin, json={"image": images[1]})).raise_for_status()
                 (await client.post(api+"/restart", headers=admin, json={"user_id": "alice"})).raise_for_status()
                 new = generation("alice")

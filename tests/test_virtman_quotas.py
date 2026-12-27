@@ -61,7 +61,8 @@ class QuotaTests(VirtmanFixture):
         )
         self.assertEqual(sum(isinstance(r, dict) for r in results), 1)
         self.assertEqual([r.code for r in results if isinstance(r, ManagedError)], ["quota_exceeded"])
-        self.assertEqual(self.commands(), ["ensure"])
+        self.assertEqual(self.commands().count("ensure"), 1)
+        self.assertEqual(set(self.commands()), {"ensure", "inspect"})
         row, = await self.rows()
         self.assertEqual([p.name for p in (self.dir / "homes").iterdir()], [row.id])
 

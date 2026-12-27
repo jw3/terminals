@@ -4,9 +4,9 @@ Run Terminals as a dedicated Linux service account on the KVM host. Each templat
 
 ## Host and guest
 
-- Install a Virtman build with `vmn managed`, local libvirt/QEMU, virtiofsd, qemu-img and genisoimage, mkisofs or xorrisofs. Use the service account’s libvirt access and Virtman configuration for every worker. The initial backend supports local QEMU system or session URIs with an active network named `default` providing IPv4 DHCP.
-- Use Virtman 0.1.17 or a compatible build. Check `vmn managed validate --help` for `--incumbent-uuid` before deploying this adapter. From the paired Virtman checkout run `cargo build --locked --release --bin vmn --bin vmn-terminal` and select the binaries under `target/release/`. A missing or incompatible validation command blocks a restart or replacement before shutdown.
-- Allow the Terminals service to use Linux `memfd_create`. The adapter supplies private validate and ensure requests on stdin from anonymous memory files. Inspect, stop and retire read from `/dev/null`. This lets a fast command return its result even if it exits before the event loop resumes.
+- Install a Virtman build with `vmn managed`, local libvirt/QEMU, virtiofsd, qemu-img and genisoimage, mkisofs or xorrisofs. Use the service account’s libvirt access and Virtman configuration for every worker. Local QEMU system or session connections require an active network named `default` with a dynamic IPv4 DHCP address range.
+- Use Virtman 0.4.0 or a compatible build. Check `vmn managed validate --help` for `--incumbent-uuid` and `vmn managed retire --help` for both `--replacement-stdin` and `--validation-id`. From the paired Virtman checkout run `cargo build --locked --release --bin vmn --bin vmn-terminal` and select the binaries under `target/release/`. The server rejects a missing or malformed validation ID before stopping a running guest.
+- Allow the Terminals service to use Linux `memfd_create`. The adapter supplies the same private request bytes to validate, guarded retire and ensure on stdin from anonymous memory files. Inspect, stop and ordinary retire read from `/dev/null`. This lets a fast command return its result even if it exits before the event loop resumes.
 - Give the service a writable, protected Virtman storage root and a separate workspace parent. The proxy must be able to reach guest TCP port 8000 on the VM network. Run this on a private network where host-to-guest HTTP traffic is trusted. Template-specific network profiles, container security options, storage modes and container-entrypoint egress filtering are rejected.
 - Install prepared, cloud-init enabled qcow2 images under exact registry names. Inside each image, use the Rust `vmn-terminal` launcher, its two systemd units, and Open Terminal. Match the numeric UID/GID of the guest’s unprivileged `user` account to the Terminals service account. A guest writes to its own mode-0700 workspace through virtiofs. The Virtman README documents the guest build.
 - Grant libvirt/QEMU search access on the storage parents and access to private VM media. The service must be able to read the inventory and backing chains of other retained VMs, including running guests. On a dedicated test host, using the same dedicated UID/GID for the QEMU file-access account and Terminals satisfies DAC. Configure permissions and mandatory-access-control rules for the production host. Keep seed media private.
@@ -46,7 +46,9 @@ Terminals passes this absolute config path to every managed command. Each worker
 
 Set the usual `MACHINES_API_KEY` for clients. Give each separate Terminals installation its own `MACHINES_VIRTMAN_OWNER` and install key. The allowlist applies again at provisioning time, including older templates. The defaults are one vCPU, 2048 MiB of RAM, and a 12 GiB virtual root disk. The existing resource caps apply. Template resource values must resolve to whole CPUs, MiB and GiB respectively. Disk size controls the VM root. The host filesystem controls workspace capacity.
 
-`MACHINES_VIRTMAN_COMMAND_TIMEOUT_SECONDS` defaults to 120. The provisioning deadline includes DHCP, Open Terminal startup, and an authenticated HTTP probe from the proxy. The probe requires an anonymous rejection and an authenticated response identifying the correct home. `MACHINES_VIRTMAN_FORCE=true` explicitly selects immediate power-off for stop and retire. Graceful shutdown is the default.
+`MACHINES_VIRTMAN_COMMAND_TIMEOUT_SECONDS` defaults to 120. The provisioning deadline includes waiting for the template and instance locks, DHCP, Open Terminal startup, and an authenticated HTTP probe. Resolving the guest again during the same proxy request uses the remaining budget. The probe requires an anonymous rejection and an authenticated response identifying the correct home. Terminals rechecks the current observation before sending the credential and after successful authentication. Virtman OpenAPI discovery makes one attempt per request. After a rejection, a fresh request resolves the guest again.
+
+`MACHINES_VIRTMAN_FORCE=true` explicitly selects immediate power-off for stop and ordinary retirement. Guarded retirement always requires an inactive incumbent. Graceful shutdown is the default.
 
 ## Capacity and workspace quotas
 
@@ -73,7 +75,9 @@ Workspace enforcement requires a quota-enabled filesystem and the deployment's r
 
 Template creation, edits and provisioning enforce approved image names, integer resource units, explicit server caps and a 65,536-byte limit on the final UTF-8 request. Environment keys must match `[A-Za-z_][A-Za-z_0-9]*`. Use string values without NUL. The server supplies the guest API key. Image availability, format, size, ownership and network readiness are checked on the KVM host at use time.
 
-A template edit takes effect on the next start or explicit restart. An unchanged restart validates the current generation before stopping it. A replacement validates the exact candidate against the recorded incumbent. Validation is a point-in-time check. Loss of a dependency after retirement can still prevent startup. Inspect the lifecycle row's `virtman.replacement` object before changing the template again.
+A template edit takes effect on the next start or explicit restart. An unchanged restart validates the current generation before stopping it. For a replacement, Terminals saves Virtman's opaque `validation_id` alongside the candidate UUID and configuration digest before shutdown. Virtman checks the candidate again under the storage lock before removing the old root. If the image or workspace changed, the replacement stops with an error. Restore the validated resource and retry the same operation. A successful guarded retirement must echo the saved ID before Terminals can advance to ensure. Loss of a dependency after retirement can still prevent startup.
+
+Complete any pending replacements with the previous pairing before upgrading all workers together. An older pending replacement without a validation ID requires operator review. Inspect the lifecycle row's `virtman.replacement` object before changing the template again. Ordinary reset and delete discard user data, so never use them to bypass a rejected replacement.
 
 | Recorded phase | Recovery |
 | --- | --- |
@@ -81,6 +85,10 @@ A template edit takes effect on the next start or explicit restart. An unchanged
 | `validated` | The incumbent may still be running. Retry the same start with the same template. Terminals checks identities and dependencies again. |
 | `retiring` | Keep the saved candidate configuration. Resolve storage references or inventory failures, then retry. The old root disk may already be gone. |
 | `ensuring` | The candidate is now the recorded generation. Retry start to finish provisioning or authenticate and adopt it. Successful readiness clears the record. |
+
+To abandon an interrupted replacement in `validated` or `retiring`, inspect the incumbent by its recorded UUID. If it is still `defined` and `shutoff`, restore the exact original template settings and start the environment. Terminals verifies the home, original configuration digest and provider validation before clearing the pending replacement and resuming the original disk and credential. If Virtman reports `retiring`, `retired` or an absent domain, keep the candidate configuration and recover the original operation. This procedure cannot restore a discarded root disk.
+
+Reset and delete refuse to interrupt a guarded retirement already in progress. Retry the pending replacement first. When a scheduled reset falls due during replacement, Terminals completes the guarded retirement, applies the reset and allocates a fresh UUID for the new home.
 
 These records contain identifiers and configuration digests. Keep the corresponding template, installation key and Virtman data together. Do not remove the row, change the owner or reset the workspace as a way to retry.
 
@@ -132,6 +140,8 @@ export VMN_LIVE_URL=http://127.0.0.1:3000
 export VMN_LIVE_DB=/srv/terminals/test.sqlite3
 export VMN_LIVE_IMAGE=open-terminal-v1
 export VMN_LIVE_REPLACEMENT=open-terminal-v2
+# Optional. Choose a size that fits both images. Defaults to 9 GiB.
+export VMN_LIVE_ROOT_GIB=12
 # Optional. Allow this name in Terminals and leave it absent from the registry.
 export VMN_LIVE_INVALID_IMAGE=open-terminal-missing
 python -m unittest discover -s tests -p test_virtman_live.py -v

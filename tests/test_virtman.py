@@ -38,6 +38,8 @@ obs = json.loads(file.read_text()) if file.exists() else dict(version=1, owner=o
     uuid=uid, name='terminal-'+key, state='absent', started_at=None, ipv4=None)
 with (root/'argv').open('a') as log:
     log.write(json.dumps(args)+'\\n')
+def validation_id(data):
+    return hashlib.sha256(data + (b'swapped' if (root/'swapped').exists() else b'')).hexdigest()
 if verb == 'validate':
     (root/'validate.bytes').write_bytes(payload)
     if (root/'invalid').exists():
@@ -49,6 +51,8 @@ if verb == 'validate':
     if (root/'mismatch').exists():
         incumbent = uid
     obs.update(state='validated', incumbent_uuid=incumbent)
+    if not (root/'legacy').exists():
+        obs['validation_id'] = 'bad' if (root/'invalid-pin').exists() else validation_id(payload)
     print(json.dumps(obs))
     sys.exit(0)
 if verb == 'ensure':
@@ -58,11 +62,24 @@ if verb == 'ensure':
 if verb == 'stop':
     obs['state']='shutoff'
 if verb == 'retire':
+    if '--replacement-stdin' in args:
+        assert '--force' not in args and obs['state'] in {'absent', 'shutoff'}
+        payload = sys.stdin.buffer.read()
+        (root/'retire.bytes').write_bytes(payload)
+        pin = args[args.index('--validation-id')+1]
+        if pin != validation_id(payload):
+            print(json.dumps(dict(version=1,error=dict(code='ownership_conflict'))))
+            sys.exit(1)
+        obs['validation_id'] = pin
+    else:
+        assert '--validation-id' not in args and not sys.stdin.buffer.read()
     if (root/'busy').exists():
         print(json.dumps(dict(version=1,error=dict(code='storage_in_use'))))
         sys.exit(1)
     obs.update(state='absent',generation_state='retired')
 file.write_text(json.dumps(obs))
+if verb == 'retire' and (root/'bad-echo').exists():
+    obs['validation_id'] = '0'*64
 loss = root/('lose' if verb == 'ensure' else 'lose-'+verb)
 if loss.exists():
     loss.unlink()

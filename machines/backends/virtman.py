@@ -36,7 +36,7 @@ REQUEST_LIMIT = 65_536
 
 
 def _payload(cfg, key, uid, root, credential):
-    """Serialize once for both validation and ensure. Never persist these bytes."""
+    """Serialize once for validation, guarded retirement and ensure. Never persist these bytes."""
     request = {k: v for k, v in cfg.items() if k != "env"}
     request.update(version=1, owner=settings.virtman_owner, instance=key, uuid=uid,
                    name=f"terminal-{key}", workspace={"source": str(root / key), "target": "/home/user"},
@@ -227,7 +227,7 @@ class VirtmanBackend(Backend):
             row.data = {**(row.data or {}), "virtman": state}
             await session.commit()
 
-    async def _call(self, verb, key, gen, request=None, *, incumbent=None):
+    async def _call(self, verb, key, gen, request=None, *, incumbent=None, validation_id=None):
         timeout = settings.virtman_command_timeout_seconds
         args = [settings.virtman_binary, "--config", str(self.config_path), "managed", verb]
         if verb in {"ensure", "validate"}:
@@ -238,7 +238,11 @@ class VirtmanBackend(Backend):
             args += ["--owner", settings.virtman_owner, "--instance", key, "--uuid", gen["uuid"]]
             if verb != "inspect":
                 args += ["--timeout", str(timeout)]
-                if settings.virtman_force:
+                if verb == "retire" and (request is not None or validation_id is not None):
+                    if not request or not validation_id:
+                        raise ManagedError("invalid_state")
+                    args += ["--replacement-stdin", "--validation-id", validation_id]
+                elif settings.virtman_force:
                     args += ["--force"]
         try:
             with _managed_stdin(request) as stdin:
@@ -273,10 +277,13 @@ class VirtmanBackend(Backend):
                     obs["instance"] != key or (obs["state"] != "absent" and obs["name"] != f"terminal-{key}")):
                 raise ValueError()
             if verb == "validate":
-                if obs["state"] != "validated" or obs["incumbent_uuid"] != incumbent:
+                if (obs["state"] != "validated" or obs["incumbent_uuid"] != incumbent
+                        or not re.fullmatch("[0-9a-f]{64}", obs["validation_id"])):
                     raise ValueError
             elif obs["state"] not in {"absent", "running", "shutoff", "shutdown", "paused", "blocked",
                                      "crashed", "pmsuspended"}:
+                raise ValueError
+            if validation_id is not None and obs["validation_id"] != validation_id:
                 raise ValueError
             if obs["state"] == "running":
                 if obs["ipv4"] is not None:
@@ -316,20 +323,24 @@ class VirtmanBackend(Backend):
         if not stat.S_ISDIR(st.st_mode) or [st.st_dev, st.st_ino] != state["home"]:
             raise ManagedError("ownership_conflict", "Virtman workspace identity changed")
 
-    async def _retire(self, key, state, *, candidate=None):
+    async def _retire(self, key, state, *, payload=None):
         gen = state.get("generation")
         if gen:
+            pending = state.get("replacement")
+            if bool(pending) != bool(payload):
+                raise ManagedError("invalid_state")
             gen["retiring"] = True
             await self._save(key, state)
-            obs = await self._call("retire", key, gen)
+            obs = await self._call("retire", key, gen, payload,
+                                   validation_id=pending["validation_id"] if pending else None)
             if obs["state"] != "absent" or obs.get("generation_state") != "retired":
                 raise ManagedError("invalid_state", "Virtman retirement is incomplete")
-            state["generation"] = candidate
-            if candidate is not None:
-                state["replacement"]["phase"] = "ensuring"
+            state["generation"] = pending["candidate"] if pending else None
+            if pending:
+                pending["phase"] = "ensuring"
             await self._save(key, state)
 
-    async def _probe_guest(self, ip, credential, *, current=None):
+    async def _probe_guest(self, ip, credential, *, current):
         """A successful rejection and an authenticated home identify Open Terminal."""
         url = f"http://{ip}:8000/files/cwd"
         try:
@@ -338,9 +349,8 @@ class VirtmanBackend(Backend):
                 raise ManagedError("bootstrap_failed", "Guest endpoint permits unauthenticated requests")
             if denied.status_code not in (401, 403):
                 return False
-            # A read-only poll runs outside the provisioning lock. Recheck
-            # ownership and the address before sending the generation key.
-            if current is not None and not await current():
+            # DHCP can change even while the provisioning lock is held.
+            if not await current():
                 return False
             res = await self.client.get(url, headers={"Authorization": f"Bearer {credential}"})
             return res.status_code == 200 and res.json().get("home") == "/home/user"
@@ -349,10 +359,14 @@ class VirtmanBackend(Backend):
 
     async def _ready(self, key, gen, obs):
         credential = self._guest_key(key, gen)
+
+        async def current():
+            return await self._call("inspect", key, gen) == obs
+
         while obs["state"] == "running":
             if obs["ipv4"]:
                 ip = str(ipaddress.IPv4Address(obs["ipv4"]))
-                if await self._probe_guest(ip, credential):
+                if await self._probe_guest(ip, credential, current=current) and await current():
                     return dict(workload_name=f"terminal-{key}", host=ip, port=8000,
                                 api_key=credential, started_at=parse_started_at(obs.get("started_at")))
             await asyncio.sleep(.5)
@@ -415,17 +429,12 @@ class VirtmanBackend(Backend):
         """Validate before any disruption. A retry reuses the exact recorded identity."""
         incumbent = state["generation"]
         pending = state.get("replacement")
-        if pending and pending["phase"] != "ensuring":
+        if pending:
             if pending["incumbent"] != incumbent["uuid"]:
                 raise ManagedError("ownership_conflict")
             candidate = pending["candidate"]
-            if candidate["config"] != digest:
-                if pending["phase"] == "retiring":
-                    raise ManagedError("invalid_state", "Restore the template used by the pending replacement")
-                candidate = None
         else:
-            candidate = None
-        candidate = candidate or {"uuid": str(uuid.uuid4()), "config": digest}
+            candidate = {"uuid": str(uuid.uuid4()), "config": digest}
         record_resources(candidate, cfg)
         payload = self._request(cfg, key, candidate)
         # Once Virtman records retirement, the incumbent no longer qualifies
@@ -436,10 +445,15 @@ class VirtmanBackend(Backend):
             return candidate, payload
         # An initial ensure may have failed before writing any provider record.
         reserved = obs["state"] != "absent" or obs.get("generation_state") is not None
-        await self._call("validate", key, candidate, payload,
-                         incumbent=incumbent["uuid"] if reserved else None)
+        validation = await self._call("validate", key, candidate, payload,
+                                      incumbent=incumbent["uuid"] if reserved else None)
+        pin = validation["validation_id"]
+        if (pending and pending["candidate"]["uuid"] == candidate["uuid"]
+                and pending["validation_id"] != pin):
+            raise ManagedError("ownership_conflict", "The validated replacement changed")
         async with admission(async_session, key, candidate):
-            state["replacement"] = {"incumbent": incumbent["uuid"], "candidate": candidate, "phase": "validated"}
+            state["replacement"] = {"incumbent": incumbent["uuid"], "candidate": candidate,
+                                    "validation_id": pin, "phase": "validated"}
             await self._save(key, state)
         return candidate, payload
 
@@ -469,14 +483,28 @@ class VirtmanBackend(Backend):
             await self._save(key, state)
         running = bool(obs and obs["state"] == "running")
         pending = state and state.get("replacement")
+        if (pending and pending["phase"] in {"validated", "retiring"}
+                and gen["config"] == digest and pending["candidate"]["config"] != digest):
+            # The operator restored the original template. Only a positively
+            # identified, intact, stopped incumbent can cancel the handoff.
+            if obs.get("generation_state") != "defined" or obs["state"] != "shutoff":
+                raise ManagedError("invalid_state", "The original guest must still be defined and shut off")
+            await self._call("validate", key, gen, self._request(cfg, key, gen))
+            gen.pop("retiring", None)
+            state.pop("replacement")
+            await self._save(key, state)
+            pending = None
         if pending:
-            if pending["phase"] == "ensuring" and gen["config"] == digest:
+            pin = pending.get("validation_id")
+            if not isinstance(pin, str) or not re.fullmatch("[0-9a-f]{64}", pin):
+                raise ManagedError("invalid_state", "Resolve the unverified pending replacement before starting")
+            if pending["candidate"]["config"] != digest:
+                raise ManagedError("invalid_state", "Restore the template used by the pending replacement")
+            if pending["phase"] == "ensuring":
                 # Lost ensure response. Adopt an already running candidate.
                 restart = False
-            elif pending["phase"] == "validated" and pending["candidate"]["config"] == digest:
+            elif pending["phase"] == "validated":
                 restart = True
-            elif pending["phase"] == "retiring" and pending["candidate"]["config"] != digest:
-                raise ManagedError("invalid_state", "Restore the template used by the pending replacement")
         starting = not running or restart or bool(gen and gen.get("retiring"))
         if starting:
             if gen:
@@ -489,17 +517,16 @@ class VirtmanBackend(Backend):
                 await self._call("validate", key, gen, payload)
             if running:
                 await stop_instance(self, template_id, context_id)
-            if await self._apply_due_reset(template_id, context_id, spec):
-                state = None
-                gen = None
-                if not candidate:
-                    payload = None
-            if candidate and gen:
+            if candidate:
+                # Finish the protected handoff before a due reset can discard
+                # its validation ID. A reset starts over with a fresh UUID.
                 state["replacement"]["phase"] = "retiring"
-                await self._retire(key, state, candidate=candidate)
+                await self._retire(key, state, payload=payload)
                 gen = candidate
-            elif not gen:
-                gen = candidate or {"uuid": str(uuid.uuid4()), "config": digest}
+            if await self._apply_due_reset(template_id, context_id, spec):
+                state = gen = payload = None
+            if not gen:
+                gen = {"uuid": str(uuid.uuid4()), "config": digest}
                 record_resources(gen, cfg)
                 state = await self._home(key, state, generation=gen)
             elif gen.get("retiring"):
@@ -563,6 +590,12 @@ class VirtmanBackend(Backend):
             if os.path.lexists(self.root/key):
                 raise ManagedError("ownership_conflict", "Unrecorded workspace requires operator review")
             return
+        if state.get("replacement", {}).get("phase") == "retiring":
+            # Ordinary retirement cannot finish a guarded retirement. Keep
+            # the pending ID until the original request has been reconciled.
+            obs = await self._call("inspect", key, state["generation"])
+            if obs.get("generation_state") == "retiring":
+                raise ManagedError("invalid_state", "Finish the guarded retirement before deleting the workspace")
         state["resetting"] = True
         state.pop("replacement", None)
         await self._save(key, state)
