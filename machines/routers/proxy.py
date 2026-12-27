@@ -7,6 +7,7 @@ The template's stored scope determines the instance; paths mirror Open Terminal.
 import asyncio
 import inspect
 import json
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Optional
 from urllib.parse import quote
@@ -18,8 +19,9 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, R
 from fastapi.responses import JSONResponse, StreamingResponse
 from loguru import logger
 from starlette.background import BackgroundTask
+from starlette.requests import ClientDisconnect
 
-from machines.backends.base import ProvisioningError
+from machines.backends.base import ProvisioningError, provisioning_deadline
 from machines.backends.errors import ManagedError, managed_error_response, request_id
 from machines.config import settings
 from machines.utils.context import (
@@ -144,9 +146,6 @@ async def _resolve_instance(
             )
         options = {}
         if settings.backend == "virtman":
-            # Re-resolution after a transport failure must share the first budget.
-            if not hasattr(request.state, "provision_deadline"):
-                request.state.provision_deadline = asyncio.get_running_loop().time() + settings.provision_timeout_seconds
             options["deadline"] = request.state.provision_deadline
         info = await backend.ensure_terminal(
             template_id=template_id, context_id=context_id, record_activity=True, **options
@@ -172,8 +171,8 @@ async def _try_resolve_instance(
     """Like _resolve_instance, but returns None instead of raising (except HTTP errors, if asked)."""
     try:
         return await _resolve_instance(conn, user_id, template_id=template_id, context_id=context_id)
-    except (HTTPException, ManagedError):
-        if reraise_http:
+    except (HTTPException, ManagedError) as exc:
+        if reraise_http or (isinstance(exc, ManagedError) and exc.code == "deadline_exceeded"):
             raise
         logger.error("Re-resolving machine for user {} was rejected", user_id)
     except Exception as exc:
@@ -184,6 +183,35 @@ async def _try_resolve_instance(
 # ---------------------------------------------------------------------------
 # Internal proxy helper
 # ---------------------------------------------------------------------------
+
+@asynccontextmanager
+async def _proxy_budget(conn, *, forwarding=False):
+    """Use the original request clock for every lookup, connection and retry."""
+    if settings.backend != "virtman":
+        yield
+        return
+
+    state = conn.state
+    if not hasattr(state, "proxy_deadline"):
+        now = asyncio.get_running_loop().time()
+        state.proxy_deadline = now + settings.virtman_proxy_timeout_seconds
+        state.provision_deadline = min(state.proxy_deadline, now + settings.provision_timeout_seconds)
+
+    # A short boot limit must not truncate execution on a ready machine.
+    # Forwarding ends at HTTP response headers. Established streams and
+    # WebSocket sessions retain their existing timeouts.
+    deadline = state.proxy_deadline if forwarding else state.provision_deadline
+    try:
+        async with provisioning_deadline(deadline):
+            yield
+    except ManagedError as exc:
+        if exc.code != "deadline_exceeded":
+            raise
+        raise ManagedError(
+            "deadline_exceeded",
+            "Machine request timed out. Check this machine's readiness before retrying.",
+        ) from None
+
 
 # New routes are single-submission by default, even when their body is buffered.
 _SAFE_READ_PATHS = frozenset({
@@ -235,10 +263,11 @@ async def _proxy_request(
     """
     # Inspecting machine health must never provision, wake, or keep an instance alive.
     existing_only = path.rstrip("/") == "system/info"
-    instance = await _resolve_instance(
-        request, user_id, template_id=template_id, context_id=context_id,
-        existing_only=existing_only,
-    )
+    async with _proxy_budget(request):
+        instance = await _resolve_instance(
+            request, user_id, template_id=template_id, context_id=context_id,
+            existing_only=existing_only,
+        )
 
     rid = request_id(request)
     headers = dict(request.headers)
@@ -260,28 +289,37 @@ async def _proxy_request(
         )
         or request.headers.get("transfer-encoding") is not None
     )
-    body = None if stream_body else await request.body()
+    async with _proxy_budget(request, forwarding=True):
+        body = None if stream_body else await request.body()
 
     safe_read = request.method in {"GET", "HEAD"} and path.rstrip("/") in _SAFE_READ_PATHS
     max_attempts = 1 if stream_body or existing_only else 5
     for attempt in range(max_attempts):
-        client = await _get_proxy_client(instance.host, instance.port)
         target_url = f"http://{instance.host}:{instance.port}/{path}"
         if request.query_params:
             target_url += f"?{request.query_params}"
         headers["authorization"] = f"Bearer {instance.api_key}"
+        sending = False
         try:
-            content = request.stream() if stream_body else body
-            upstream_resp = await client.send(
-                client.build_request(
-                    method=request.method,
-                    url=target_url,
-                    headers=headers,
-                    content=content,
-                ),
-                stream=True,
-            )
+            async with _proxy_budget(request, forwarding=True):
+                client = await _get_proxy_client(instance.host, instance.port)
+                # is_disconnected may consume an ASGI message. Only probe after
+                # buffering the complete request, never ahead of a streamed body.
+                if settings.backend == "virtman" and not stream_body and await request.is_disconnected():
+                    return Response(status_code=499)
+                outgoing = client.build_request(
+                    method=request.method, url=target_url, headers=headers,
+                    content=request.stream() if stream_body else body,
+                )
+                sending = True
+                upstream_resp = await client.send(outgoing, stream=True)
             break
+        except ManagedError as exc:
+            if not sending or safe_read or exc.code != "deadline_exceeded":
+                raise
+            # The absolute request deadline may have cancelled a write or
+            # the wait for its response. Never replay an ambiguous submission.
+            return _proxy_failure(rid, httpx.TimeoutException("Proxy deadline"), unknown=True)
         except httpx.TransportError as exc:
             request.app.state.backend.invalidate_status(template_id, context_id)
             # Only connection setup proves the guest hasn't received a command.
@@ -291,9 +329,10 @@ async def _proxy_request(
             if attempt + 1 >= max_attempts or not (before_send or stale_read):
                 return _proxy_failure(rid, exc, unknown=not (safe_read or before_send))
             logger.debug("Retrying proxy request_id={!r} attempt={} type={}", rid, attempt + 1, type(exc).__name__)
-            if before_send:
-                await asyncio.sleep(1)
-            instance = await _try_resolve_instance(request, user_id, template_id, context_id)
+            async with _proxy_budget(request):
+                if before_send:
+                    await asyncio.sleep(1)
+                instance = await _try_resolve_instance(request, user_id, template_id, context_id)
             if instance is None:
                 return _proxy_failure(rid, exc, unknown=False)
 
@@ -386,9 +425,10 @@ async def _resolve_template_spec(template_id):
 
 @router.get("/openapi.json")
 async def get_openapi_spec(request: Request, user_id: str = Depends(verify_proxy_user)):
-    template_id, context_id = await _request_target(request, user_id)
-    instance = await _resolve_instance(request, user_id, template_id, context_id)
-    return JSONResponse(content=_strip_auth_from_spec(await _fetch_spec_with_retry(instance)))
+    async with _proxy_budget(request):
+        template_id, context_id = await _request_target(request, user_id)
+        instance = await _resolve_instance(request, user_id, template_id, context_id)
+        return JSONResponse(content=_strip_auth_from_spec(await _fetch_spec_with_retry(instance)))
 
 
 _READINESS_TIMEOUT = 4
@@ -423,9 +463,15 @@ async def proxy(path: str, request: Request, background_tasks: BackgroundTasks,
     # Keep the reserved path out of the auto-provisioning proxy for all verbs.
     if path.rstrip("/") == "_virtman/readiness":
         return await _virtman_readiness(request, x_user_id)
-    template_id, context_id = await _request_target(request, x_user_id)
-    return await _proxy_request(request, x_user_id, path, background_tasks,
-                                template_id=template_id, context_id=context_id)
+    try:
+        async with _proxy_budget(request):
+            template_id, context_id = await _request_target(request, x_user_id)
+        return await _proxy_request(request, x_user_id, path, background_tasks,
+                                    template_id=template_id, context_id=context_id)
+    except ClientDisconnect:
+        # A caller can leave while the guest is booting or mid-upload.
+        # There is no client left to receive an error and no safe replay.
+        return Response(status_code=499)
 
 
 # ---------------------------------------------------------------------------
@@ -487,13 +533,13 @@ async def _validate_ws_auth(
     return user_id
 
 
-async def _relay_websocket(
-    ws: WebSocket, path: str, user_id: str, *, template_id: str, context_id: str = DEFAULT_CONTEXT_ID
-) -> None:
+async def _connect_websocket(ws, path, user_id, template_id, context_id):
     try:
         instance = await _resolve_instance(
             ws, user_id, template_id=template_id, context_id=context_id
         )
+    except ManagedError:
+        raise
     except Exception as e:
         logger.error("Failed to resolve instance for WS: {}", type(e).__name__)
         await ws.close(code=4003, reason="Failed to resolve machine")
@@ -501,7 +547,6 @@ async def _relay_websocket(
 
     # Retry WebSocket connection — the container may still be starting.
     max_retries = 5
-    upstream = None
     for attempt in range(max_retries):
         upstream_url = f"ws://{instance.host}:{instance.port}/{quote(path, safe='/')}"
         if ws.query_params:
@@ -514,7 +559,7 @@ async def _relay_websocket(
                 max_size=20 * 1024 * 1024,
                 **({"proxy": None} if settings.backend == "virtman" and _WS_SUPPORTS_PROXY else {}),
             )
-            break
+            return upstream, instance
         except (
             ConnectionRefusedError,
             OSError,
@@ -532,15 +577,32 @@ async def _relay_websocket(
             await ws.close(code=4003, reason="Machine is unreachable")
             return
 
+
+async def _close_ws_error(ws, exc):
+    if exc.code == "deadline_exceeded":
+        await ws.close(code=4008, reason="Machine startup timed out. Check readiness before reconnecting.")
+    else:
+        await ws.close(code=4003, reason="Failed to resolve machine")
+
+
+async def _relay_websocket(
+    ws: WebSocket, path: str, user_id: str, *, template_id: str, context_id: str = DEFAULT_CONTEXT_ID
+) -> None:
     try:
+        async with _proxy_budget(ws):
+            connection = await _connect_websocket(ws, path, user_id, template_id, context_id)
+        if connection is None:
+            return
+        upstream, instance = connection
         async with upstream:
             # Browser views authenticate upstream with the capability in the URL.
             if not path.startswith("browser/view/"):
-                await upstream.send(json.dumps({
-                    **ws.state.auth,
-                    "token": instance.api_key,
-                    "chat_id": ws.headers.get("x-session-id", ""),
-                }))
+                async with _proxy_budget(ws):
+                    await upstream.send(json.dumps({
+                        **ws.state.auth,
+                        "token": instance.api_key,
+                        "chat_id": ws.headers.get("x-session-id", ""),
+                    }))
 
             backend = ws.app.state.backend
 
@@ -590,6 +652,8 @@ async def _relay_websocket(
                     await ws.close(code=upstream.close_code, reason=upstream.close_reason)
                 except Exception:
                     pass
+    except ManagedError as exc:
+        await _close_ws_error(ws, exc)
     except Exception as e:
         logger.error("Machine WebSocket proxy error: {}", type(e).__name__)
 
@@ -608,7 +672,11 @@ async def ws_proxy(ws: WebSocket, path: str, user_id: str = Query("")):
         if effective_user is None:
             return
     try:
-        template_id, context_id = await _request_target(ws, effective_user)
+        async with _proxy_budget(ws):
+            template_id, context_id = await _request_target(ws, effective_user)
+    except ManagedError as exc:
+        await _close_ws_error(ws, exc)
+        return
     except HTTPException as exc:
         await ws.close(code=4004, reason=str(exc.detail))
         return

@@ -198,6 +198,147 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.status_code, 409)
         self.assertEqual(response.json()["code"], "ownership_conflict")
 
+    async def test_proxy_budget_includes_template_resolution_and_read_only_status(self):
+        async def blocked(*args, **kwargs):
+            await asyncio.sleep(5)
+
+        with (
+            patch.object(settings, "virtman_proxy_timeout_seconds", .1),
+            patch.object(proxy, "_request_target", blocked),
+        ):
+            for path in ("/files/cwd", "/openapi.json"):
+                response = await asyncio.wait_for(self.client.get(path), 1)
+                self.assertEqual(response.status_code, 504)
+                self.assertEqual(response.json()["code"], "deadline_exceeded")
+                self.assertIn("readiness", response.json()["detail"])
+        with patch.object(settings, "provision_timeout_seconds", .1):
+            self.backend.get_terminal_info.side_effect = blocked
+            response = await asyncio.wait_for(self.client.get("/system/info"), 1)
+            self.assertEqual(response.status_code, 504)
+        self.backend.ensure_terminal.assert_not_awaited()
+
+    async def test_no_retry_after_connect_backoff_exhausts_budget(self):
+        send = Mock(side_effect=httpx.ConnectError("unavailable"))
+        await self.transport(send)
+        with patch.object(settings, "virtman_proxy_timeout_seconds", .1):
+            response = await asyncio.wait_for(self.client.post("/execute"), .8)
+        self.assertEqual(response.status_code, 504)
+        self.assertEqual(response.json()["code"], "deadline_exceeded")
+        self.assertEqual(response.json()["request_id"], "example-id")
+        self.backend.ensure_terminal.assert_awaited_once()
+        send.assert_called_once()
+
+    async def test_boot_and_dispatch_share_one_proxy_clock(self):
+        async def boot(**kwargs):
+            await asyncio.sleep(.15)
+            return guest()
+
+        async def headers(request):
+            await asyncio.sleep(.15)
+            return httpx.Response(200, content=b"ok")
+
+        self.backend.ensure_terminal.side_effect = boot
+        await self.transport(headers)
+        with patch.object(settings, "virtman_proxy_timeout_seconds", .23):
+            response = await self.client.get("/files/cwd")
+            self.assertEqual(response.status_code, 504)
+            self.assertEqual(response.json()["code"], "deadline_exceeded")
+            settings.backend = "docker"
+            self.assertEqual((await self.client.get("/files/cwd")).content, b"ok")
+
+    async def test_timeout_during_dispatch_never_replays_ambiguous_command(self):
+        sent = []
+
+        async def stalled(request):
+            sent.append(request.url.path)
+            await asyncio.sleep(5)
+
+        await self.transport(stalled)
+        with patch.object(settings, "virtman_proxy_timeout_seconds", .1):
+            for method, path, code in (
+                ("GET", "/openapi.json", "deadline_exceeded"),
+                ("GET", "/files/cwd", "deadline_exceeded"),
+                ("POST", "/execute", "execution_outcome_unknown"),
+                ("POST", "/api/terminals", "execution_outcome_unknown"),
+                ("PUT", "/files/write", "execution_outcome_unknown"),
+            ):
+                with self.subTest(path=path):
+                    sent.clear()
+                    req = self.client.request(method, path, content=b"private")
+                    response = await asyncio.wait_for(req, 1)
+                    self.assertEqual(response.status_code, 504)
+                    self.assertEqual(response.json()["code"], code)
+                    self.assertNotIn("private", response.text)
+                    self.assertEqual(sent, [path])
+
+    async def test_ready_command_and_established_stream_outlive_boot_deadline(self):
+        class SlowStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b"start"
+                await asyncio.sleep(.25)
+                yield b"end"
+
+        async def command(request):
+            await asyncio.sleep(.12)
+            return httpx.Response(200, stream=SlowStream())
+
+        await self.transport(command)
+        with (
+            patch.object(settings, "provision_timeout_seconds", .06),
+            patch.object(settings, "virtman_proxy_timeout_seconds", .25),
+        ):
+            response = await self.client.post("/execute")
+        self.assertEqual(response.content, b"startend")
+        self.backend.ensure_terminal.assert_awaited_once()
+
+    async def test_client_disconnect_during_start_prevents_submission(self):
+        send = Mock(return_value=httpx.Response(200))
+        await self.transport(send)
+        for messages in (
+            [{"type": "http.disconnect"}],
+            [{"type": "http.request", "body": b"command"}, {"type": "http.disconnect"}],
+        ):
+            request = proxy.Request({
+                "type": "http", "method": "POST", "path": "/execute",
+                "app": self.app, "headers": [(b"x-machine-template-id", b"guest")],
+                "query_string": b"",
+            }, receive=AsyncMock(side_effect=messages))
+            response = await proxy.proxy("execute", request, None, "alice")
+            self.assertEqual(response.status_code, 499)
+        send.assert_not_called()
+
+    async def test_ws_deadline_includes_connection_backoff_and_handshake(self):
+        async def stalled_connect(*args, **kwargs):
+            await asyncio.sleep(5)
+
+        for effect in (stalled_connect, ConnectionRefusedError()):
+            ws = SimpleNamespace(app=self.app, headers={}, query_params={},
+                                 state=SimpleNamespace(auth={"type": "auth"}), close=AsyncMock())
+            with (
+                patch.object(settings, "virtman_proxy_timeout_seconds", .1),
+                patch.object(proxy.websockets, "connect", AsyncMock(side_effect=effect)) as connect,
+            ):
+                await asyncio.wait_for(proxy._relay_websocket(ws, "events", "alice", template_id="t"), .8)
+            ws.close.assert_awaited_once()
+            self.assertEqual(ws.close.await_args.kwargs["code"], 4008)
+            connect.assert_awaited_once()
+
+    async def test_ws_deadline_ends_after_authentication(self):
+        async def endpoint(socket):
+            await socket.recv()
+            await asyncio.sleep(.35)
+            await socket.send("still connected")
+
+        server = await self.enterAsyncContext(await websockets.serve(endpoint, "127.0.0.1", 0))
+        self.backend.ensure_terminal.return_value = guest(port=server.sockets[0].getsockname()[1])
+        ws = SimpleNamespace(
+            app=self.app, headers={}, query_params={}, state=SimpleNamespace(auth={"type": "auth"}),
+            receive=asyncio.Queue().get, send_text=AsyncMock(), close=AsyncMock(),
+        )
+        with patch.object(settings, "virtman_proxy_timeout_seconds", .2):
+            await asyncio.wait_for(proxy._relay_websocket(ws, "events", "alice", template_id="t"), 2)
+        ws.send_text.assert_awaited_once_with("still connected")
+
     async def test_virtman_http_discovery_and_websocket_bypass_environment_proxy(self):
         proxied = []
         requests = []

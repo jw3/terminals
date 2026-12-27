@@ -40,6 +40,8 @@ MACHINES_VIRTMAN_KEY_FILE=/srv/terminals/install.key
 MACHINES_IMAGE=open-terminal-v1
 MACHINES_ALLOWED_IMAGES=open-terminal-v1,open-terminal-v2
 MACHINES_PROVISION_TIMEOUT_SECONDS=300
+MACHINES_VIRTMAN_LIFECYCLE_TIMEOUT_SECONDS=170
+MACHINES_VIRTMAN_PROXY_TIMEOUT_SECONDS=285
 ```
 
 Terminals passes this absolute config path to every managed command. Each worker pins the file contents at startup. Restart workers after editing the file. Existing generations stay bound to their recorded libvirt connection and workspace. To upgrade an existing installation, configure its original connection, storage root, workspace, owner, database and install key before restarting. Replace `MACHINES_VIRTMAN_CONNECT` with `MACHINES_VIRTMAN_CONFIG`. Use the same profile for manual operations, for example `vmn --config /etc/terminals/virtman.toml images`.
@@ -49,6 +51,26 @@ Set the usual `MACHINES_API_KEY` for clients. Give each separate Terminals insta
 `MACHINES_VIRTMAN_COMMAND_TIMEOUT_SECONDS` defaults to 120. The provisioning deadline includes waiting for the template and instance locks, DHCP, Open Terminal startup, and an authenticated HTTP probe. Resolving the guest again during the same proxy request uses the remaining budget. The probe requires an anonymous rejection and an authenticated response identifying the correct home. Terminals rechecks the current observation before sending the credential and after successful authentication. Virtman OpenAPI discovery makes one attempt per request. After a rejection, a fresh request resolves the guest again.
 
 `MACHINES_VIRTMAN_FORCE=true` explicitly selects immediate power-off for stop and ordinary retirement. Guarded retirement always requires an inactive incumbent. Graceful shutdown is the default.
+
+## Startup deadlines and recovery
+
+Set the Virtman limits in positive, finite seconds. Leave time for cleanup and for the caller to receive the error. Open WebUI 0.14.0 allows 180 seconds for lifecycle calls and 300 seconds for HTTP machine requests. Raising only the provisioning timeout cannot extend either limit.
+
+| Request | Virtman limit | Coverage |
+| --- | ---: | --- |
+| Start and restart | 170 s | Template lookup, locks, validation, shutdown during restart, replacement, boot and authenticated readiness |
+| HTTP proxy | 285 s | Lookup, startup, connection attempts, retry delays, upload and waiting for response headers |
+| OpenAPI and WebSocket setup | 285 s | Discovery or connection through sending guest authentication |
+
+The shorter of the applicable limit and `MACHINES_PROVISION_TIMEOUT_SECONDS` applies to startup. The latter defaults to 120 seconds unless configured. A ready guest can use the remaining HTTP proxy budget to handle a command. Established WebSockets and response streams retain their own timeouts. A new resolution never restarts the request clock. The [readiness endpoint](#readiness-for-interactive-clients) retains its independent four-second limit.
+
+On expiry, check the **same machine and user context**. A domain can be running before it accepts authenticated requests.
+
+1. For HTTP 504 `deadline_exceeded`, read `GET /_virtman/readiness` through the authenticated machine proxy. In WebUI use `/api/v1/machines/<encoded-machine-id>/_virtman/readiness`. Poll with backoff and a finite time limit. WebUI may show only the error detail. A timed-out WebSocket setup closes with code 4008.
+2. If Start timed out, a subsequent Start on the unchanged template can adopt a ready VM and finish recording its boot. Readiness alone never completes that transition. For an interrupted Restart, check for a changed boot token before reporting success. Do not automatically repeat Restart, Reset or Delete.
+3. A timed-out submission may return `execution_outcome_unknown`. Check the effects in the guest before acting. Do not resend commands, terminal creation or uploads to discover whether they ran.
+
+When cancellation follows creation of a home, the worker allows up to one extra second for its first identity commit while holding the locks. If ownership could not be recorded, the next request refuses the directory. Inspect it before operator recovery. The service never adopts an unrecorded home automatically.
 
 ## Capacity and workspace quotas
 
@@ -129,7 +151,7 @@ command or terminal creation to recover a missing response.
 
 ## Verification
 
-A timeout can follow a successful VM creation or shutdown. Retry the same Terminals environment. To diagnose it manually, use the installation owner, the template/context instance ID and its saved UUID with `vmn managed inspect`. For a storage dependency or incomplete inventory, keep the row and ledger, restore access or resolve the dependency, then repeat the action. If a workspace exists before its ownership is recorded, inspect it on the host before moving it aside or restoring its matching database record.
+To diagnose a timeout manually, use the installation owner, the template/context instance ID and its saved UUID with `vmn managed inspect`. For a storage dependency or incomplete inventory, keep the row and ledger, restore access or resolve the dependency, then reconcile the saved generation. If a workspace exists before its ownership is recorded, inspect it on the host before moving it aside or restoring its matching database record.
 
 Run the regular tests from the Terminals checkout with `python -m unittest discover -s tests -v` and the Virtman tests with `cargo test --all-targets`. The fast suites use a subprocess protocol fixture, SQLite, the libvirt test driver, real qcow2 files and seed ISOs.
 

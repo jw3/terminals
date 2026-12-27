@@ -367,7 +367,9 @@ Every `MACHINES_*` setting also accepts its `TERMINALS_*` name. You can mix pref
 | `MACHINES_PROXY_READ_TIMEOUT_SECONDS` | `360` | Timeout while waiting for upstream proxy responses. Set this above the maximum `/execute?wait` value for Machine (Open Terminal). |
 | `MACHINES_PROXY_WRITE_TIMEOUT_SECONDS` | `300` | Timeout while sending proxied request bodies upstream |
 | `MACHINES_PROXY_POOL_TIMEOUT_SECONDS` | `300` | Timeout while waiting for an upstream proxy connection from the pool |
-| `MACHINES_PROVISION_TIMEOUT_SECONDS` | `120` | Timeout waiting for machine readiness on the `docker` and `kubernetes-operator` backends |
+| `MACHINES_PROVISION_TIMEOUT_SECONDS` | `120` | Timeout waiting for machine readiness on the `docker`, `kubernetes-operator` and `virtman` backends |
+| `MACHINES_VIRTMAN_LIFECYCLE_TIMEOUT_SECONDS` | `170` | Virtman start and restart deadline, including lookup, lock waits and readiness |
+| `MACHINES_VIRTMAN_PROXY_TIMEOUT_SECONDS` | `285` | Virtman proxy deadline through HTTP response headers, discovery or WebSocket setup. See [startup and recovery](docs/virtman.md#startup-deadlines-and-recovery). |
 
 ### Docker
 
