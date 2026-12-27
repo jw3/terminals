@@ -54,6 +54,13 @@ class Settings(BaseSettings):
     virtman_workspace_root: str = ""
     virtman_command_timeout_seconds: int = Field(default=120, gt=0)
     virtman_force: bool = False
+    # Installation reservations include stopped and pending environments.
+    virtman_max_environments: int = Field(default=0, ge=0)
+    virtman_max_environments_per_user: int = Field(default=0, ge=0)
+    virtman_max_vcpus: int = Field(default=0, ge=0)
+    virtman_max_memory_mib: int = Field(default=0, ge=0)
+    virtman_max_root_disk_gib: int = Field(default=0, ge=0)
+    virtman_workspace_limit_mib: int = Field(default=0, ge=0)
 
     # Docker settings
     image: str = "ghcr.io/open-webui/open-terminal:latest"

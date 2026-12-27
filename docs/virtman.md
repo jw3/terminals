@@ -48,6 +48,27 @@ Set the usual `MACHINES_API_KEY` for clients. Give each separate Terminals insta
 
 `MACHINES_VIRTMAN_COMMAND_TIMEOUT_SECONDS` defaults to 120. The provisioning deadline includes DHCP, Open Terminal startup, and an authenticated HTTP probe from the proxy. The probe requires an anonymous rejection and an authenticated response identifying the correct home. `MACHINES_VIRTMAN_FORCE=true` explicitly selects immediate power-off for stop and retire. Graceful shutdown is the default.
 
+## Capacity and workspace quotas
+
+Set the following integer limits on **every worker**. Each defaults to zero, which disables that check. Negative limits fail configuration validation.
+
+| Setting | What counts |
+| --- | --- |
+| `MACHINES_VIRTMAN_MAX_ENVIRONMENTS` | All retained Virtman environments in this Terminals database |
+| `MACHINES_VIRTMAN_MAX_ENVIRONMENTS_PER_USER` | Environments across all templates for the same `user:` context. Shared, chat and model contexts have no user attribution. |
+| `MACHINES_VIRTMAN_MAX_VCPUS` | Total reserved virtual CPUs |
+| `MACHINES_VIRTMAN_MAX_MEMORY_MIB` | Total reserved guest RAM in MiB |
+| `MACHINES_VIRTMAN_MAX_ROOT_DISK_GIB` | Total virtual root disk capacity in GiB, including unallocated space in sparse disks |
+| `MACHINES_VIRTMAN_WORKSPACE_LIMIT_MIB` | Filesystem project quota in MiB on each persistent home directory |
+
+The first five limits use the Terminals lifecycle records. On a single SQLite host, workers must share the same database and the adjacent `.terminal-locks` directory. Budget separately for other guests, base images, workspace storage and host overhead.
+
+Terminals reserves capacity before the first provisioning attempt. Stopped guests and incomplete attempts retain their reservations. A replacement occupies one slot and reserves the larger of the old and new sizes for each resource until retirement succeeds. A rejected allocation returns HTTP 409 `quota_exceeded`. A rejected resize leaves the running guest intact. Reducing limits preserves access, same-size restarts, previously approved retries and size reductions. To release capacity, complete a delete or reset through Terminals. Both can erase the workspace. A fresh allocation after reset is subject to the current limits.
+
+**Upgrading an existing installation.** Stop old workers before bringing up the new version. Initially leave aggregate resource limits at zero. Finish any interrupted replacements, then access or start each retained environment with its original effective configuration. Start will boot a stopped guest. Terminals records resource sizes only when the configuration digest matches the saved generation. If a template changed, restore the matching settings for adoption or plan a controlled retirement after safeguarding the home. Restart all workers with the desired limits. Missing or invalid sizes return HTTP 409 `quota_unverified` on growth in an affected resource. Count limits alone need no historical sizes.
+
+Workspace enforcement requires a quota-enabled filesystem and the deployment's restricted `/usr/local/sbin/virtman-workspace-quota` helper via noninteractive sudo. Terminals checks the recorded directory identity and applies the policy at creation, resume and restart. Warm requests skip this step. On enrollment failure the start fails with `storage_failed`. Repair the filesystem or helper and retry the same environment. Setting the application limit to zero skips enrollment and leaves existing filesystem quotas in place.
+
 ## Replacement and recovery
 
 Template creation, edits and provisioning enforce approved image names, integer resource units, explicit server caps and a 65,536-byte limit on the final UTF-8 request. Environment keys must match `[A-Za-z_][A-Za-z_0-9]*`. Use string values without NUL. The server supplies the guest API key. Image availability, format, size, ownership and network readiness are checked on the KVM host at use time.

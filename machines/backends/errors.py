@@ -14,6 +14,8 @@ FAILURES = {
     "invalid_request": (422, "Check the VM configuration, image, storage and network."),
     "ownership_conflict": (409, "Verify the recorded guest and workspace ownership."),
     "storage_in_use": (409, "Storage is in use. Check references before retrying."),
+    "quota_exceeded": (409, "The installation has no capacity for this allocation."),
+    "quota_unverified": (409, "Verify existing Virtman reservations before allocating more capacity."),
     "invalid_state": (409, "Inspect the current guest state before retrying."),
     "connection_failed": (503, "Check the Virtman service and libvirt connection."),
     "storage_failed": (503, "Check the managed storage and workspace."),

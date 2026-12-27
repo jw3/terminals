@@ -20,6 +20,8 @@ import httpx
 
 from machines.backends.base import Backend, parse_started_at
 from machines.backends.errors import ManagedError
+from machines.backends.virtman_quota import admission, record_resources
+from machines.backends.workspace_quota import ensure_workspace_quota
 from machines.config import settings
 from machines.db.session import async_session
 from machines.models.template import TemplateLifecycleState
@@ -285,19 +287,23 @@ class VirtmanBackend(Backend):
         except (ValueError, KeyError, TypeError, AttributeError):
             raise ManagedError("invalid_response") from None
 
-    async def _home(self, key, state):
-        scope = self._scope()
-        if state is None:
-            # The trusted parent is shared by all workers. A lost DB commit cannot grant adoption.
-            try:
-                os.mkdir(key, mode=0o700, dir_fd=self.root_fd)
-            except FileExistsError:
-                raise ManagedError("ownership_conflict", "Unrecorded workspace requires operator review") from None
-            st = os.stat(key, dir_fd=self.root_fd, follow_symlinks=False)
-            os.fsync(self.root_fd)
-            state = {"scope": scope, "home": [st.st_dev, st.st_ino], "generation": None}
-            await self._save(key, state)
+    async def _home(self, key, state, *, generation=None):
+        if generation:
+            async with admission(async_session, key, generation):
+                if state is None:
+                    scope = self._scope()
+                    # A lost DB commit cannot grant adoption of an unrecorded directory.
+                    try:
+                        os.mkdir(key, mode=0o700, dir_fd=self.root_fd)
+                    except FileExistsError:
+                        raise ManagedError("ownership_conflict", "Unrecorded workspace requires operator review") from None
+                    st = os.stat(key, dir_fd=self.root_fd, follow_symlinks=False)
+                    os.fsync(self.root_fd)
+                    state = {"scope": scope, "home": [st.st_dev, st.st_ino]}
+                state["generation"] = generation
+                await self._save(key, state)
         self._check_home(key, state)
+        await ensure_workspace_quota(key, state["home"])
         return state
 
     def _check_home(self, key, state):
@@ -420,6 +426,7 @@ class VirtmanBackend(Backend):
         else:
             candidate = None
         candidate = candidate or {"uuid": str(uuid.uuid4()), "config": digest}
+        record_resources(candidate, cfg)
         payload = self._request(cfg, key, candidate)
         # Once Virtman records retirement, the incumbent no longer qualifies
         # for validation. Complete only the transition previously authorized.
@@ -431,8 +438,9 @@ class VirtmanBackend(Backend):
         reserved = obs["state"] != "absent" or obs.get("generation_state") is not None
         await self._call("validate", key, candidate, payload,
                          incumbent=incumbent["uuid"] if reserved else None)
-        state["replacement"] = {"incumbent": incumbent["uuid"], "candidate": candidate, "phase": "validated"}
-        await self._save(key, state)
+        async with admission(async_session, key, candidate):
+            state["replacement"] = {"incumbent": incumbent["uuid"], "candidate": candidate, "phase": "validated"}
+            await self._save(key, state)
         return candidate, payload
 
     async def _ensure_terminal(self, template_id, context_id=DEFAULT_CONTEXT_ID, spec=None, *, restart=False):
@@ -454,6 +462,11 @@ class VirtmanBackend(Backend):
             state = None
         gen = state and state["generation"]
         obs = await self._call("inspect", key, gen) if gen else None
+        if gen and gen["config"] == digest and "resources" not in gen:
+            # Backfill pre-quota rows only from an identical effective request.
+            # Other workers fail closed on missing sizes until the commit.
+            record_resources(gen, cfg)
+            await self._save(key, state)
         running = bool(obs and obs["state"] == "running")
         pending = state and state.get("replacement")
         if pending:
@@ -466,7 +479,8 @@ class VirtmanBackend(Backend):
                 raise ManagedError("invalid_state", "Restore the template used by the pending replacement")
         starting = not running or restart or bool(gen and gen.get("retiring"))
         if starting:
-            state = await self._home(key, state)
+            if gen:
+                state = await self._home(key, state)
             payload = candidate = None
             if gen and gen["config"] != digest:
                 candidate, payload = await self._prepare_replacement(key, state, cfg, digest, obs)
@@ -476,7 +490,7 @@ class VirtmanBackend(Backend):
             if running:
                 await stop_instance(self, template_id, context_id)
             if await self._apply_due_reset(template_id, context_id, spec):
-                state = await self._home(key, None)
+                state = None
                 gen = None
                 if not candidate:
                     payload = None
@@ -486,8 +500,8 @@ class VirtmanBackend(Backend):
                 gen = candidate
             elif not gen:
                 gen = candidate or {"uuid": str(uuid.uuid4()), "config": digest}
-                state["generation"] = gen
-                await self._save(key, state)
+                record_resources(gen, cfg)
+                state = await self._home(key, state, generation=gen)
             elif gen.get("retiring"):
                 raise ManagedError("invalid_state", "Retirement requires reconciliation")
             obs = await self._call("ensure", key, gen, payload or self._request(cfg, key, gen))
