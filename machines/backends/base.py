@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 from abc import ABC
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
 from machines.config import settings
@@ -34,6 +35,29 @@ class ProvisioningError(RuntimeError):
     """Machine provisioning failed with a reason suitable for the client."""
 
 
+@asynccontextmanager
+async def provisioning_deadline(deadline=None):
+    """Include template and instance lock contention in the Virtman startup budget."""
+    if settings.backend != "virtman":
+        yield
+        return
+
+    from machines.backends.errors import ManagedError
+    now = asyncio.get_running_loop().time()
+    if deadline is None:
+        deadline = now + settings.provision_timeout_seconds
+    if deadline <= now:
+        raise ManagedError("deadline_exceeded")
+    budget = asyncio.timeout_at(deadline)
+    try:
+        async with budget:
+            yield
+    except TimeoutError:
+        if not budget.expired():
+            raise
+        raise ManagedError("deadline_exceeded") from None
+
+
 class Backend(ABC):
     """Backend caches use the same deterministic key as persistent lifecycle state."""
 
@@ -58,11 +82,12 @@ class Backend(ABC):
                       self._activity_synced_at, self._running_checked_at):
             cache.pop(key, None)
 
-    async def ensure_terminal(self, template_id, context_id=DEFAULT_CONTEXT_ID, *, record_activity=False):
+    async def ensure_terminal(self, template_id, context_id=DEFAULT_CONTEXT_ID, *, record_activity=False, deadline=None):
         from machines.utils.instances import instance_lock
         context_id = normalize_context_id(context_id)
         key = self._key(template_id, context_id)
         async with (
+            provisioning_deadline(deadline),
             instance_lock("template:" + template_id, shared=True),
             instance_lock(key, timeout=self._provision_lock_timeout),
         ):

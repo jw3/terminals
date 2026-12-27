@@ -120,6 +120,37 @@ class ProxyTests(unittest.IsolatedAsyncioTestCase):
                 response = await self.client.request(method, path)
                 self.assertEqual(response.content, b"ready")
                 self.assertEqual(attempts, [("127.0.0.1", "Bearer guest-key"), ("127.0.0.2", "Bearer new-key")])
+                first, retry = self.backend.ensure_terminal.await_args_list[-2:]
+                self.assertEqual(first.kwargs["deadline"], retry.kwargs["deadline"])
+
+    async def test_virtman_discovery_never_resends_a_rejected_credential(self):
+        sent = []
+
+        def rejected(request):
+            sent.append((request.url.host, request.headers["authorization"]))
+            return httpx.Response(status, text="private error")
+
+        await self.transport(rejected)
+        with patch.object(proxy, "_SPEC_FETCH_DELAY", 0):
+            for status in (401, 403):
+                with self.subTest(status=status):
+                    sent.clear()
+                    response = await self.client.get("/openapi.json")
+                    self.assertEqual(response.status_code, 502)
+                    self.assertEqual(response.json()["code"], "invalid_response")
+                    self.assertNotIn("private error", response.text)
+                    self.assertNotIn("guest-key", response.text)
+                    self.assertEqual(sent, [("127.0.0.1", "Bearer guest-key")])
+
+    async def test_discovery_retry_stays_available_for_containers(self):
+        settings.backend = "docker"
+        handler = Mock(side_effect=[httpx.ConnectError("not ready"), httpx.Response(200, json={"paths": {}})])
+        await self.transport(handler)
+        with patch.object(proxy, "_SPEC_FETCH_DELAY", 0):
+            response = await self.client.get("/openapi.json")
+        self.assertEqual(response.json(), {"paths": {}})
+        self.assertEqual(handler.call_count, 2)
+        self.assertNotIn("deadline", self.backend.ensure_terminal.await_args.kwargs)
 
     async def test_readiness_does_not_provision_and_uploads_are_one_shot(self):
         async def chunks():

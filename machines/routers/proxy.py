@@ -142,8 +142,14 @@ async def _resolve_instance(
                 host=info["host"],
                 port=info["port"], api_key=info["api_key"],
             )
+        options = {}
+        if settings.backend == "virtman":
+            # Re-resolution after a transport failure must share the first budget.
+            if not hasattr(request.state, "provision_deadline"):
+                request.state.provision_deadline = asyncio.get_running_loop().time() + settings.provision_timeout_seconds
+            options["deadline"] = request.state.provision_deadline
         info = await backend.ensure_terminal(
-            template_id=template_id, context_id=context_id, record_activity=True
+            template_id=template_id, context_id=context_id, record_activity=True, **options
         )
     except TemplateNotFoundError as exc:
         raise HTTPException(404, "Template not found") from exc
@@ -330,6 +336,13 @@ async def _fetch_spec_with_retry(instance: InstanceInfo) -> dict:
             resp.raise_for_status()
             return resp.json()
         except Exception as e:
+            # Virtman already authenticated the guest during resolution. A
+            # retry would reuse a possibly stale address and generation key.
+            if settings.backend == "virtman":
+                code = "deadline_exceeded" if isinstance(e, httpx.TimeoutException) else "invalid_response"
+                raise ManagedError(
+                    code, "Open Terminal discovery failed. Check guest readiness before retrying."
+                ) from None
             last_err = e
             if attempt < _SPEC_FETCH_RETRIES - 1:
                 logger.debug("Spec fetch attempt {} failed ({}), retrying...", attempt + 1, type(e).__name__)

@@ -1,7 +1,7 @@
 """Cross-worker locks and cleanup for deterministic terminal environments."""
 import asyncio
 import hashlib
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from fastapi import HTTPException
 from sqlalchemy import text
@@ -234,12 +234,17 @@ async def change_instance(backend, template_id, context_id, action):
     new image or setup script takes effect right away. Stop leaves it stopped until
     it is next used or started.
     """
+    from machines.backends.base import provisioning_deadline
     from machines.db.session import async_session
     from machines.models.template import TemplateLifecycleState
     from machines.utils.context import get_terminal_id
     from machines.utils.template_specs import resolve_template_spec
     key = get_terminal_id(template_id, context_id)
-    async with instance_lock("template:" + template_id, shared=True), instance_lock(key):
+    async with (
+        provisioning_deadline() if action == "restart" else nullcontext(),
+        instance_lock("template:" + template_id, shared=True),
+        instance_lock(key),
+    ):
         spec = await resolve_template_spec(template_id)
         async with async_session() as session:
             row = await session.get(TemplateLifecycleState, key)
